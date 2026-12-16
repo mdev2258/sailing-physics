@@ -1,4 +1,5 @@
 // Every variable the sim exposes. The UI mutates these objects directly; the sim reads them each step.
+import { boatClass, type BoatClassId } from './classes';
 
 export interface WindParams {
   speedKn: number; // mean true wind at 10 m
@@ -55,6 +56,7 @@ export interface ControlParams {
   jibSheet: number;
   gennakerHoisted: boolean;
   gennakerSheet: number;
+  poleAft: number; // spinnaker pole (guy): 0 = at the forestay … 1 = squared right back (symmetric kites only)
   kicker: number; // vang 0..1
   downhaul: number; // luff downhaul (cunningham) 0..1
   barberHauler: number; // jib barber hauler: 0 off … 1 lead pulled fully in & down
@@ -94,6 +96,7 @@ export interface BoatSetup {
 }
 
 export interface SimParams {
+  boatClass: BoatClassId;
   wind: WindParams;
   weather: WeatherParams;
   waves: WaveParams;
@@ -103,8 +106,9 @@ export interface SimParams {
 }
 
 /** Defaults: a pleasant 12 kt northerly in Chichester Harbour an hour before HW. */
-export function defaultParams(): SimParams {
+export function defaultParams(classId: BoatClassId = 'iso'): SimParams {
   return {
+    boatClass: classId,
     // Wind from true north by default, steady in direction, so north-up views read like a points-of-sail diagram.
     wind: { speedKn: 12, fromDeg: 0, gustiness: 0.25, gustScaleM: 80, shiftAmpDeg: 0, shiftPeriodS: 90, gradientExp: 1 / 7 },
     weather: { airTempC: 14, pressureHPa: 1013, humidityPct: 75, waterTempC: 13, salinityPSU: 33, rain: 0, fog: 0, cloud: 0.3 },
@@ -114,19 +118,13 @@ export function defaultParams(): SimParams {
     },
     tide: { rangeM: 4.0, chartDepthM: 1.0, hoursFromHW: -1, periodH: 12.42, maxStreamKn: 1.2, floodToDeg: 350, advanceWithSim: true },
     controls: {
-      rudderDeg: 0, mainsheet: 0.85, jibSheet: 0.85, gennakerHoisted: false, gennakerSheet: 0.5,
+      rudderDeg: 0, mainsheet: 0.85, jibSheet: 0.85, gennakerHoisted: false, gennakerSheet: 0.5, poleAft: 0.5,
       kicker: 0.5, downhaul: 0.2, outhaul: 0.5, barberHauler: 0.3, bridleLengthM: 1.0, forestayTension: 0.5, boardDown: 1,
       helmFwd: 0, helmOut: 0.5, crewFwd: 0, crewOut: 0.5, side: 'auto',
       autoHike: true, heelTargetDeg: 3, autoTrim: false, autopilot: false, autopilotMode: 'heading', autopilotHeadingDeg: 0, autopilotTwaDeg: 45,
       assistLevel: 'custom', steerAssist: false, noGoGuard: false, autoRight: false,
     },
-    setup: {
-      // ISO: 100 kg hull, 14.3 m² upwind (main/jib split estimated), 18.8 m² asymmetric.
-      hullMassKg: 100, rigMassKg: 14, helmMassKg: 72, crewMassKg: 65,
-      mainAreaM2: 10.4, jibAreaM2: 3.9, gennakerAreaM2: 18.8, mastRakeDeg: 5,
-      // 1.75 m hull, 2.0 m over the wings (published ISO beams)
-      wings: false, wingWidthM: 0.125,
-    },
+    setup: { ...boatClass(classId).setup },
   };
 }
 

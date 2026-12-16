@@ -52,6 +52,13 @@ export function applyAssists(boat: Boat, st: AssistState, c: ControlParams, dt: 
     }
     c.jibSheet = clamp(st.trim[1] - 0.3 * st.depower, 0, 1);
     c.gennakerSheet = clamp(st.trim[2] - (boat.genHoist > 0.5 ? 0.8 * st.depower : 0), 0, 1);
+    // Symmetric kite: square the pole to the apparent wind (pole angle off the bow ≈ AWA − 90°).
+    const k = boat.cls.rig.kite;
+    if (k.kind === 'sym' && boat.genHoist > 0.3) {
+      const want = clamp(Math.abs(tel.awaDeg) - 90, k.minDeg, k.maxDeg);
+      const target = (want - k.minDeg) / (k.maxDeg - k.minDeg);
+      c.poleAft = clamp(c.poleAft + clamp(target - c.poleAft, -0.4 * dt, 0.4 * dt), 0, 1);
+    }
   }
   st.hadTrim = c.autoTrim;
 
