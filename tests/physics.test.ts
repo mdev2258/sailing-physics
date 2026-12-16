@@ -6,11 +6,12 @@ import { airDensity, tideState, waterDensity } from '../src/physics/environment'
 import { WaveField, fetchLimitedSea, solveK } from '../src/physics/waves';
 import { G, KN, wrap180, wrap360 } from '../src/physics/math';
 import { pointOfSail, tackName } from '../src/physics/pointsOfSail';
+import type { BoatClassId } from '../src/physics/classes';
 import { Quaternion, Vector3 } from 'three';
 
 /** Calm, steady conditions so each test isolates one effect. */
-function calm(mod: (p: SimParams) => void = () => {}): SimParams {
-  const p = defaultParams();
+function calm(mod: (p: SimParams) => void = () => {}, boat: BoatClassId = 'iso'): SimParams {
+  const p = defaultParams(boat);
   p.wind.gustiness = 0;
   p.wind.shiftAmpDeg = 0;
   p.tide.maxStreamKn = 0;
@@ -355,29 +356,30 @@ describe('wings, slot and transom', () => {
   });
 });
 
+/** GZ at a forced heel, with the boat settled at its floating height (crew on the centreline). */
+function gzCurve(degs: number[], boat: BoatClassId = 'iso') {
+  const p = calm((p) => { p.wind.speedKn = 0; p.waves.autoFromWind = false; p.waves.heightM = 0; p.controls.autoHike = false; p.controls.helmOut = 0; p.controls.crewOut = 0; }, boat);
+  const sim = new Simulation(p);
+  sim.reset(0, 0);
+  sim.run(5);
+  const b = sim.boat as unknown as { q: Quaternion; pos: Vector3; vel: Vector3; omega: Vector3; mass: number; F: number[]; step: (...a: unknown[]) => void; centres: { gzM: number } };
+  const q0 = b.q.clone();
+  const fwd = new Vector3(1, 0, 0).applyQuaternion(q0);
+  const W = b.mass * G;
+  return degs.map((deg) => {
+    let lo = -1, hi = 1;
+    for (let i = 0; i < 40; i++) {
+      const y = (lo + hi) / 2;
+      b.q.copy(new Quaternion().setFromAxisAngle(fwd, (deg * Math.PI) / 180).multiply(q0));
+      b.pos.y = y; b.vel.set(0, 0, 0); b.omega.set(0, 0, 0);
+      b.step(1e-7, 0, sim.env, p.controls);
+      if (b.F[1] + W > W) lo = y; else hi = y; // too much buoyancy → float higher
+    }
+    return b.centres.gzM;
+  });
+}
+
 describe('stability curve', () => {
-  /** GZ at a forced heel, with the boat settled at its floating height (crew on the centreline). */
-  function gzCurve(degs: number[]) {
-    const p = calm((p) => { p.wind.speedKn = 0; p.waves.autoFromWind = false; p.waves.heightM = 0; p.controls.autoHike = false; p.controls.helmOut = 0; p.controls.crewOut = 0; });
-    const sim = new Simulation(p);
-    sim.reset(0, 0);
-    sim.run(5);
-    const b = sim.boat as unknown as { q: Quaternion; pos: Vector3; vel: Vector3; omega: Vector3; mass: number; F: number[]; step: (...a: unknown[]) => void; centres: { gzM: number } };
-    const q0 = b.q.clone();
-    const fwd = new Vector3(1, 0, 0).applyQuaternion(q0);
-    const W = b.mass * G;
-    return degs.map((deg) => {
-      let lo = -1, hi = 1;
-      for (let i = 0; i < 40; i++) {
-        const y = (lo + hi) / 2;
-        b.q.copy(new Quaternion().setFromAxisAngle(fwd, (deg * Math.PI) / 180).multiply(q0));
-        b.pos.y = y; b.vel.set(0, 0, 0); b.omega.set(0, 0, 0);
-        b.step(1e-7, 0, sim.env, p.controls);
-        if (b.F[1] + W > W) lo = y; else hi = y; // too much buoyancy → float higher
-      }
-      return b.centres.gzM;
-    });
-  }
   it('has the classic dinghy shape: stiff at first, peak around 20–30°, vanishing before 80°', () => {
     const degs = [5, 10, 20, 25, 30, 50, 80];
     const gz = Object.fromEntries(gzCurve(degs).map((g, i) => [degs[i], g]));
@@ -460,3 +462,135 @@ describe('seakeeping', () => {
     expect(heaveResponse(14)).toBeGreaterThan(0.7);
   });
 });
+
+describe('420', () => {
+  const c420 = (mod: (p: SimParams) => void = () => {}) => calm(mod, '420');
+  const avg = (sim: Simulation, k: 'stwKn' | 'vmgKn', n = 16) => { let v = 0; for (let i = 0; i < n; i++) { sim.run(0.5); v += sim.boat.tel[k]; } return v / n; };
+
+  it('floats upright at its all-up mass, a little deeper than the lighter-for-its-size ISO', () => {
+    const still = (p: SimParams) => { p.wind.speedKn = 0; p.waves.autoFromWind = false; p.waves.heightM = 0; p.controls.autoHike = false; p.controls.crewOut = 0; p.controls.helmOut = 0; };
+    const sim = new Simulation(c420(still));
+    sim.reset(0, 0);
+    sim.run(15);
+    const s = sim.params.setup;
+    const m = s.hullMassKg + s.rigMassKg + s.helmMassKg + s.crewMassKg;
+    expect(sim.boat.cls.id).toBe('420');
+    expect(sim.boat.tel.dispKg).toBeGreaterThan(m * 0.97);
+    expect(sim.boat.tel.dispKg).toBeLessThan(m * 1.03);
+    expect(Math.abs(sim.boat.tel.heelDeg)).toBeLessThan(1);
+    const iso = new Simulation(calm(still));
+    iso.reset(0, 0);
+    iso.run(15);
+    expect(sim.boat.tel.draftM).toBeGreaterThan(iso.boat.tel.draftM);
+  });
+
+  it('beats upwind at a 420 pace: a bit slower than the ISO, in line with the handicaps', () => {
+    const up = (boat: BoatClassId) => {
+      const p = calm((p) => { p.controls.autopilot = true; p.controls.autoTrim = true; }, boat);
+      return avg(sail(p, 45, 30), 'stwKn');
+    };
+    const v420 = up('420'), viso = up('iso');
+    expect(v420).toBeGreaterThan(4);
+    expect(v420).toBeLessThan(6);
+    // RYA PY: ISO ≈ 922, 420 ≈ 1105 → the 420 takes ~20% longer round a course
+    expect(v420 / viso).toBeGreaterThan(0.75);
+    expect(v420 / viso).toBeLessThan(0.97);
+  });
+
+  it('carries light weather helm: left alone upwind it rounds up', () => {
+    const p = c420((p) => { p.controls.autoTrim = true; });
+    const sim = sail(p, 45, 25);
+    expect(Math.abs(wrap180(sim.boat.tel.twaDeg))).toBeLessThan(45);
+  });
+
+  it('the spinnaker makes it faster downwind', () => {
+    const run = (kite: boolean) => {
+      const p = c420((p) => { p.wind.speedKn = 14; p.controls.autopilot = true; p.controls.autoTrim = true; p.controls.gennakerHoisted = kite; p.controls.boardDown = 0.5; });
+      return avg(sail(p, 140, 35), 'stwKn');
+    };
+    expect(run(true)).toBeGreaterThan(run(false) * 1.08);
+  });
+
+  it('auto-trim squares the pole to the apparent wind, on the windward side', () => {
+    const pole = (twa: number) => {
+      const p = c420((p) => { p.controls.autopilot = true; p.controls.autoTrim = true; p.controls.gennakerHoisted = true; });
+      const sim = sail(p, twa, 30);
+      return { deg: sim.boat.pole / DEGR, side: sim.boat.side };
+    };
+    const reach = pole(110), run = pole(170);
+    expect(Math.abs(reach.deg)).toBeLessThan(25); // AWA well forward: pole near the forestay
+    expect(Math.abs(run.deg)).toBeGreaterThan(60); // dead run: squared right back
+    expect(Math.sign(run.deg)).toBe(run.side); // pole goes to windward, with the crew
+  });
+
+  it('gybes the spinnaker: the pole goes across and it comes out on the other gybe upright', () => {
+    const p = c420((p) => { applyAssistLevel(p.controls, 'easy'); p.controls.gennakerHoisted = true; });
+    const sim = new Simulation(p);
+    const h = wrap360(p.wind.fromDeg - 150);
+    sim.reset(h, 4);
+    p.controls.autopilot = true; p.controls.autopilotMode = 'heading'; p.controls.autopilotHeadingDeg = h;
+    sim.run(20);
+    const before = Math.sign(sim.boat.pole);
+    const twaBefore = Math.sign(sim.boat.tel.twaDeg);
+    expect(before).not.toBe(0);
+    requestTack(sim.boat, sim.assist, p.controls);
+    let capsized = false;
+    for (let i = 0; i < 40; i++) { sim.run(0.5); capsized ||= sim.boat.tel.capsized; }
+    expect(capsized).toBe(false);
+    expect(Math.sign(sim.boat.pole)).toBe(-before);
+    expect(Math.sign(sim.boat.tel.twaDeg)).toBe(-twaBefore);
+    expect(sim.boat.tel.stwKn).toBeGreaterThan(3);
+  });
+
+  it('centreboard pivots: half up it is shallower and its area moves aft; fully up it is in the case', () => {
+    const sim = new Simulation(c420());
+    const b = sim.boat;
+    b.board = 1;
+    const down = { ...b.updateBoardGeo(), top: [...b.boardGeo.top], tip: [...b.boardGeo.tip] };
+    b.board = 0.5;
+    const half = b.updateBoardGeo();
+    expect(down.rakeRad).toBe(0);
+    expect(half.rakeRad).toBeGreaterThan(0);
+    expect(half.tip[1]).toBeGreaterThan(down.tip[1]); // shallower
+    expect((half.top[0] + half.tip[0]) / 2).toBeLessThan((down.top[0] + down.tip[0]) / 2); // area aft
+    b.board = 0;
+    expect(b.updateBoardGeo().span).toBeLessThan(1e-6);
+  });
+
+  it('is tippier than the skiff: less righting lever, but the same classic curve shape', () => {
+    const degs = [5, 20, 25, 30, 50, 80];
+    const g420 = Object.fromEntries(gzCurve(degs, '420').map((g, i) => [degs[i], g]));
+    const giso = Object.fromEntries(gzCurve(degs, 'iso').map((g, i) => [degs[i], g]));
+    const peak420 = Math.max(g420[20], g420[25], g420[30]);
+    expect(peak420).toBeGreaterThan(g420[5]);
+    expect(peak420).toBeGreaterThan(g420[50]);
+    expect(g420[80]).toBeLessThan(0);
+    expect(peak420).toBeLessThan(Math.max(giso[20], giso[25], giso[30]));
+  });
+
+  it('easy mode stays upright with the spinnaker up in a gusty 15 kn', () => {
+    for (const twa of [100, 150]) {
+      const p = c420((p) => { applyAssistLevel(p.controls, 'easy'); p.wind.speedKn = 15; p.wind.gustiness = 0.3; p.controls.gennakerHoisted = true; });
+      const sim = new Simulation(p);
+      const h = wrap360(p.wind.fromDeg - twa);
+      sim.reset(h, 3);
+      p.controls.autopilot = true; p.controls.autopilotMode = 'heading'; p.controls.autopilotHeadingDeg = h;
+      for (let i = 0; i < 50; i++) { sim.run(0.5); expect(sim.boat.tel.capsized).toBe(false); }
+    }
+  });
+
+  it('switching class swaps the boat and resets the setup in place', () => {
+    const p = defaultParams();
+    const setup = p.setup;
+    const sim = new Simulation(p);
+    sim.setClass('420');
+    expect(sim.boat.cls.id).toBe('420');
+    expect(p.setup).toBe(setup); // same object: the UI's bindings keep working
+    expect(p.setup.mainAreaM2 + p.setup.jibAreaM2).toBeCloseTo(10.25, 2);
+    expect(p.setup.wings).toBe(false);
+    sim.setClass('iso');
+    expect(sim.boat.cls.id).toBe('iso');
+    expect(p.setup.gennakerAreaM2).toBeCloseTo(18.8, 2);
+  });
+});
+const DEGR = Math.PI / 180;

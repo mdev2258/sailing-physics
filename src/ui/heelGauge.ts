@@ -1,6 +1,6 @@
 import type { Boat } from '../physics/boat';
 import { DEG, clamp } from '../physics/math';
-import { HULL, hullPoint } from '../physics/hull';
+
 
 /**
  * Clinometer, looking forward from astern (starboard on the right). The hull section tilts with
@@ -71,16 +71,17 @@ export class HeelGauge {
     g.save();
     g.translate(cx, cy - R * 0.32);
     g.rotate(clamp(h, -90, 90) * DEG);
-    const k = (R * 0.55) / HULL.B; // metres → pixels
+    const hull = b.hull;
+    const k = (R * 0.55) / hull.B; // metres → pixels
     const s = 0.45, yWl = 0.12; // section station, waterline height in body frame
     g.beginPath();
     for (let i = 0; i <= 12; i++) {
-      const p = hullPoint(s, i / 12, 1);
+      const p = hull.hullPoint(s, i / 12, 1);
       const x = p[2] * k, y = -(p[1] - yWl) * k;
       if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
     }
     for (let i = 12; i >= 0; i--) {
-      const p = hullPoint(s, i / 12, -1);
+      const p = hull.hullPoint(s, i / 12, -1);
       g.lineTo(p[2] * k, -(p[1] - yWl) * k);
     }
     g.closePath();
@@ -88,10 +89,11 @@ export class HeelGauge {
     g.strokeStyle = '#1d4f9c'; g.lineWidth = W * 0.012; g.stroke();
     // board
     g.fillStyle = '#222831';
-    g.fillRect(-W * 0.006, yWl * k, W * 0.012, b.board * 1.0 * k * 0.55);
+    g.fillRect(-W * 0.006, yWl * k, W * 0.012, b.boardGeo.span * k * 0.55);
     // mast (stub)
     g.strokeStyle = '#c9ced3'; g.lineWidth = W * 0.012;
-    g.beginPath(); g.moveTo(0, -(0.45 - yWl) * k); g.lineTo(0, -(0.45 - yWl) * k - R * 0.5); g.stroke();
+    const deckY = hull.sheerY(s);
+    g.beginPath(); g.moveTo(0, -(deckY - yWl) * k); g.lineTo(0, -(deckY - yWl) * k - R * 0.5); g.stroke();
     // crew where they are (z, y in the boat's frame)
     const dot = (z: number, y: number, col: string) => {
       g.fillStyle = col;

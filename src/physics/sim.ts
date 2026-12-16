@@ -3,6 +3,7 @@ import { Environment } from './environment';
 import { applyAssists, newAssistState, type AssistState } from './assist';
 import { defaultParams, type SimParams } from './params';
 import { wrap360 } from './math';
+import { boatClass, type BoatClassId } from './classes';
 
 /** Fixed-timestep simulation: environment + boat + assists. Pure — runs in the browser or Node. */
 export class Simulation {
@@ -16,7 +17,19 @@ export class Simulation {
 
   constructor(public params: SimParams = defaultParams()) {
     this.env = new Environment(params);
-    this.boat = new Boat(params.setup);
+    this.boat = new Boat(params.setup, boatClass(params.boatClass));
+    this.reset();
+  }
+
+  /**
+   * Change boat. The setup (masses, sail areas, rake) goes to the new class's defaults; it's updated
+   * in place so anything holding `params.setup` (the UI) keeps working.
+   */
+  setClass(id: BoatClassId) {
+    const cls = boatClass(id);
+    this.params.boatClass = cls.id;
+    Object.assign(this.params.setup, cls.setup);
+    this.boat = new Boat(this.params.setup, cls);
     this.reset();
   }
 

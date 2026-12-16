@@ -1,6 +1,6 @@
 import GUI from 'lil-gui';
 import { applyAssistLevel, type AssistLevel, type SimParams } from '../physics/params';
-import { BRIDLE } from '../physics/boat';
+import { BOAT_CLASSES, type BoatClass, type BoatClassId } from '../physics/classes';
 
 export interface ViewOptions {
   paused: boolean;
@@ -19,12 +19,39 @@ export interface GuiActions {
   startAt: (twaDeg: number) => void;
   trimMode: () => void;
   assistChanged: () => void;
+  setClass: (id: BoatClassId) => void;
+}
+
+/** The panel, plus a hook to relabel/hide controls when the boat class changes. */
+export interface SimGui { gui: GUI; setClass: (cls: BoatClass) => void }
+
+type Ctl = ReturnType<GUI['add']>;
+/** Names and visibility for the class-dependent controls. */
+export interface ClassCtls {
+  kiteHoist?: Ctl; kiteSheet?: Ctl; kiteArea?: Ctl; pole?: Ctl; bridle?: Ctl; wings?: Ctl; wingWidth?: Ctl; board?: Ctl;
+}
+export function applyClassToCtls(k: ClassCtls, cls: BoatClass) {
+  const sym = cls.rig.kite.kind === 'sym';
+  const kite = sym ? 'Spinnaker' : 'Gennaker';
+  k.kiteHoist?.name(`${kite} hoisted (G)`);
+  k.kiteSheet?.name(`${kite} sheet  E/D`);
+  k.kiteArea?.name(`${kite} area (m²)`);
+  k.pole?.show(sym);
+  if (cls.mainsheet.kind === 'bridle') k.bridle?.min(cls.mainsheet.minLength).max(cls.mainsheet.maxLength).show();
+  else k.bridle?.hide();
+  k.wings?.show(!!cls.wings);
+  k.wingWidth?.show(!!cls.wings);
+  k.board?.name(`${cls.board.pivot ? 'Centreboard' : 'Daggerboard'} down  B/N`);
 }
 
 /** Every physics variable, grouped like a sailor thinks about them. */
-export function buildGui(p: SimParams, view: ViewOptions, act: GuiActions): GUI {
-  const gui = new GUI({ title: 'ISO sim — variables', width: 300 });
+export function buildGui(p: SimParams, view: ViewOptions, act: GuiActions): SimGui {
+  const gui = new GUI({ title: 'Dinghy sim — variables', width: 300 });
   const L = (c: ReturnType<GUI['add']>) => c.decimals(2).listen();
+  const k: ClassCtls = {};
+
+  const classes = Object.fromEntries(Object.values(BOAT_CLASSES).map((c) => [c.name, c.id]));
+  gui.add(p, 'boatClass', classes).name('Boat').listen().onChange((id: BoatClassId) => act.setClass(id));
 
   const c0 = p.controls;
   const assists = gui.addFolder('How much help?');
@@ -98,15 +125,16 @@ export function buildGui(p: SimParams, view: ViewOptions, act: GuiActions): GUI 
   const c = p.controls;
   const helm = gui.addFolder('Helm & foils');
   L(helm.add(c, 'rudderDeg', -35, 35, 0.5).name('Rudder ° (+ = to starboard)  ←/→'));
-  L(helm.add(c, 'boardDown', 0, 1, 0.01).name('Daggerboard down  B/N'));
+  k.board = L(helm.add(c, 'boardDown', 0, 1, 0.01).name('Daggerboard down  B/N'));
   (helm.add(c, 'autopilot').name('Autopilot (P)')).listen();
   L(helm.add(c, 'autopilotHeadingDeg', 0, 359, 1).name('Autopilot heading (°)'));
 
   const sails = gui.addFolder('Sails & strings');
   L(sails.add(c, 'mainsheet', 0, 1, 0.01).name('Mainsheet  W/S'));
   L(sails.add(c, 'jibSheet', 0, 1, 0.01).name('Jib sheet  Q/A'));
-  (sails.add(c, 'gennakerHoisted').name('Gennaker hoisted (G)')).listen();
-  L(sails.add(c, 'gennakerSheet', 0, 1, 0.01).name('Gennaker sheet  E/D'));
+  k.kiteHoist = (sails.add(c, 'gennakerHoisted').name('Gennaker hoisted (G)')).listen();
+  k.kiteSheet = L(sails.add(c, 'gennakerSheet', 0, 1, 0.01).name('Gennaker sheet  E/D'));
+  k.pole = L(sails.add(c, 'poleAft', 0, 1, 0.01).name('Pole: forestay … squared back  I/O'));
   (sails.add(c, 'autoTrim').name('Auto-trim sheets')).listen().onChange(custom);
 
   // Led to both side decks on the real boat; 0 = fully eased … 1 = bar tight.
@@ -115,13 +143,13 @@ export function buildGui(p: SimParams, view: ViewOptions, act: GuiActions): GUI 
   L(lines.add(c, 'kicker', 0, 1, 0.01).name('Kicker'));
   L(lines.add(c, 'outhaul', 0, 1, 0.01).name('Outhaul'));
   L(lines.add(c, 'barberHauler', 0, 1, 0.01).name('Jib barber hauler (in & down)'));
-  L(lines.add(c, 'bridleLengthM', BRIDLE.minLength, BRIDLE.maxLength, 0.01).name('Mainsheet bridle length (m)'));
+  k.bridle = L(lines.add(c, 'bridleLengthM', 0.9, 1.6, 0.01).name('Mainsheet bridle length (m)'));
   L(lines.add(c, 'forestayTension', 0, 1, 0.01).name('Forestay / rig tension'));
 
   const crew = gui.addFolder('Crew');
-  crew.add(p.setup, 'helmMassKg', 30, 120, 1).name('Helm weight (kg)');
-  crew.add(p.setup, 'crewMassKg', 30, 120, 1).name('Crew weight (kg)');
-  crew.add(p.setup, 'wings').name('Wings fitted');
+  crew.add(p.setup, 'helmMassKg', 30, 120, 1).name('Helm weight (kg)').listen();
+  crew.add(p.setup, 'crewMassKg', 30, 120, 1).name('Crew weight (kg)').listen();
+  k.wings = crew.add(p.setup, 'wings').name('Wings fitted').listen();
   L(crew.add(c, 'helmOut', -0.5, 1, 0.01).name('Helm out (0.5 side, 1 hike)'));
   L(crew.add(c, 'helmFwd', -0.8, 0.8, 0.01).name('Helm fore/aft (m)'));
   L(crew.add(c, 'crewOut', -0.5, 1, 0.01).name('Crew out (1 = flat on wire)  Z/X'));
@@ -131,15 +159,15 @@ export function buildGui(p: SimParams, view: ViewOptions, act: GuiActions): GUI 
   crew.add(c, 'heelTargetDeg', 0, 20, 0.5).name('Auto-hike heel target (°)');
 
   const su = gui.addFolder('Boat setup');
-  su.add(p.setup, 'hullMassKg', 60, 200, 1).name('Hull mass (kg)');
-  su.add(p.setup, 'rigMassKg', 5, 40, 1).name('Rig mass (kg)');
-  su.add(p.setup, 'wingWidthM', 0.05, 0.4, 0.005).name('Wing width each side (m)');
-  su.add(p.setup, 'mainAreaM2', 5, 16, 0.1).name('Main area (m²)');
-  su.add(p.setup, 'jibAreaM2', 1, 8, 0.1).name('Jib area (m²)');
-  su.add(p.setup, 'gennakerAreaM2', 5, 30, 0.1).name('Gennaker area (m²)');
-  su.add(p.setup, 'mastRakeDeg', -2, 10, 0.25).name('Mast rake (°)');
+  su.add(p.setup, 'hullMassKg', 60, 200, 1).name('Hull mass (kg)').listen();
+  su.add(p.setup, 'rigMassKg', 5, 40, 1).name('Rig mass (kg)').listen();
+  k.wingWidth = su.add(p.setup, 'wingWidthM', 0.05, 0.4, 0.005).name('Wing width each side (m)').listen();
+  su.add(p.setup, 'mainAreaM2', 4, 16, 0.05).name('Main area (m²)').listen();
+  su.add(p.setup, 'jibAreaM2', 1, 8, 0.05).name('Jib area (m²)').listen();
+  k.kiteArea = su.add(p.setup, 'gennakerAreaM2', 5, 30, 0.1).name('Gennaker area (m²)').listen();
+  su.add(p.setup, 'mastRakeDeg', -2, 10, 0.25).name('Mast rake (°)').listen();
   su.close();
 
   if (window.innerWidth < 700) gui.close();
-  return gui;
+  return { gui, setClass: (cls) => applyClassToCtls(k, cls) };
 }

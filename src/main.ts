@@ -3,7 +3,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Sky } from 'three/examples/jsm/objects/Sky.js';
 import { Simulation } from './physics/sim';
 import { DEG, clamp, towards, wrap180, wrap360 } from './physics/math';
-import { applyAssistLevel, type AssistLevel } from './physics/params';
+import { applyAssistLevel, defaultParams, type AssistLevel } from './physics/params';
+import { BOAT_CLASSES, type BoatClassId } from './physics/classes';
 import { NO_GO_DEG, requestTack } from './physics/assist';
 import { Water } from './render/water';
 import { BoatView } from './render/boatView';
@@ -17,7 +18,9 @@ import { buildGui, type ViewOptions } from './ui/gui';
 import { Hud } from './ui/hud';
 import './style.css';
 
-const sim = new Simulation();
+// ?boat=420 picks the boat; the panel can change it any time.
+const urlBoat = new URLSearchParams(location.search).get('boat')?.toLowerCase();
+const sim = new Simulation(defaultParams(urlBoat && urlBoat in BOAT_CLASSES ? (urlBoat as BoatClassId) : 'iso'));
 const p = sim.params;
 applyAssistLevel(p.controls, 'easy'); // start friendly; M or the panel changes it
 const view: ViewOptions = { paused: false, timeScale: 1, camera: 'orbit', showForces: false, showFlow: true, showCentres: true, showTrack: true, forceScaleN: 500 };
@@ -52,8 +55,15 @@ const hemi = new THREE.HemisphereLight(0xcfe3ff, 0x2a3c48, 0.9);
 scene.add(sun, sun.target, hemi);
 const water = new Water();
 scene.add(water.mesh);
-const boatView = new BoatView();
+let boatView = new BoatView(sim.boat);
 scene.add(boatView.root);
+/** A new class means a new hull and rig: rebuild the 3D model when the sim swaps boats. */
+function syncBoatView() {
+  if (boatView.cls === sim.boat.cls) return;
+  scene.remove(boatView.root);
+  boatView = new BoatView(sim.boat);
+  scene.add(boatView.root);
+}
 const flowView = new FlowView();
 scene.add(flowView.group);
 const centresView = new CentresView();
@@ -193,8 +203,21 @@ const actions = {
   startAt: (twa: number) => { sim.reset(wrap360(p.wind.fromDeg - twa)); clearTrack(); },
   trimMode: () => trim.toggle(true),
   assistChanged: () => updateHelp(),
+  setClass: (id: BoatClassId) => {
+    sim.setClass(id);
+    syncBoatView();
+    clearTrack();
+    simGui.setClass(sim.boat.cls);
+    trim.setClass(sim.boat.cls);
+    updateHelp();
+    const u = new URL(location.href);
+    u.searchParams.set('boat', id);
+    history.replaceState(null, '', u);
+  },
 };
-const gui = buildGui(p, view, actions);
+const simGui = buildGui(p, view, actions);
+const gui = simGui.gui;
+simGui.setClass(sim.boat.cls);
 const hud = new Hud(document.body);
 const dial = new PointOfSailDial(document.body);
 const heel = new HeelGauge(document.body);
@@ -209,9 +232,10 @@ const help = document.createElement('div');
 help.id = 'help';
 function updateHelp() {
   const c = p.controls;
+  const sym = sim.boat.cls.rig.kite.kind === 'sym';
   const steer = c.steerAssist ? '←/→ turn the boat (it holds the course)' + (c.noGoGuard ? ', hold into the wind to tack' : '') : '←/→ tiller';
-  help.innerHTML = `<b>${c.assistLevel === 'custom' ? 'Custom assists' : c.assistLevel[0].toUpperCase() + c.assistLevel.slice(1) + ' mode'}</b> (M to change) · ${steer} ·
-  T tack/gybe · W/S main · Q/A jib · E/D kite · G hoist kite · B/N board · Z/X crew out/in · H auto-hike · P autopilot ·
+  help.innerHTML = `<b>${sim.boat.cls.name}</b> · <b>${c.assistLevel === 'custom' ? 'Custom assists' : c.assistLevel[0].toUpperCase() + c.assistLevel.slice(1) + ' mode'}</b> (M to change) · ${steer} ·
+  T tack/gybe · W/S main · Q/A jib · E/D kite · G hoist kite ·${sym ? ' O/I pole back/forward ·' : ''} B/N board · Z/X crew out/in · H auto-hike · P autopilot ·
   R right boat · F forces · V flow · K centres · L sail trim mode · C camera · Space pause · 1–5 time scale`;
 }
 updateHelp();
@@ -288,10 +312,11 @@ function applyKeys(dt: number) {
     if (c.rudderDeg === 0) keyRudder = false;
   }
   const manualTrim = (k: string[]) => k.some((x) => held.has(x));
-  if (manualTrim(['KeyW', 'KeyS', 'KeyQ', 'KeyA', 'KeyE', 'KeyD']) && c.autoTrim) { c.autoTrim = false; c.assistLevel = 'custom'; updateHelp(); }
+  if (manualTrim(['KeyW', 'KeyS', 'KeyQ', 'KeyA', 'KeyE', 'KeyD', 'KeyO', 'KeyI']) && c.autoTrim) { c.autoTrim = false; c.assistLevel = 'custom'; updateHelp(); }
   c.mainsheet = ramp(c.mainsheet, 'KeyW', 'KeyS', 0.4);
   c.jibSheet = ramp(c.jibSheet, 'KeyQ', 'KeyA', 0.4);
   c.gennakerSheet = ramp(c.gennakerSheet, 'KeyE', 'KeyD', 0.4);
+  c.poleAft = ramp(c.poleAft, 'KeyO', 'KeyI', 0.4);
   c.boardDown = ramp(c.boardDown, 'KeyN', 'KeyB', 0.5);
   if (held.has('KeyZ') || held.has('KeyX')) { c.autoHike = false; c.crewOut = ramp(c.crewOut, 'KeyZ', 'KeyX', 0.6, -0.5, 1); }
 }
@@ -352,7 +377,8 @@ function frame(now: number) {
   // apparent wind at the masthead, in the boat frame, for the burgee
   const air = [0, 0, 0];
   const top = [0, 0, 0];
-  b.toWorldPoint([2.6, 6.9, 0], top);
+  syncBoatView();
+  b.toWorldPoint(b.mastPoint(b.cls.rig.mastHeight + 0.25), top);
   sim.env.wind.at(top[0], top[1], top[2], sim.t, air);
   const ab = [0, 0, 0];
   b.toBodyDir([air[0] - b.vel.x, 0, air[2] - b.vel.z], ab);

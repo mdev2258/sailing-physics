@@ -1,14 +1,50 @@
-# ISO Sailing Sim
+# Dinghy Sailing Sim
 
-A 3D physics simulation of an **ISO** two-person trapeze dinghy (asymmetric gennaker), running in the browser.
-Every environmental factor and every boat control is a live variable.
+A 3D physics simulation of two-person trapeze dinghies, running in the browser: the **ISO** (asymmetric
+gennaker on a sprit) and the **420** (symmetric spinnaker on a pole). Every environmental factor and every boat
+control is a live variable.
 
 ```bash
 npm install
-npm run dev        # open the printed URL
+npm run dev        # open the printed URL (add ?boat=420 to start in the 420)
 npm test           # physics regression tests (headless)
 npm run build      # static build in dist/
 ```
+
+## Boats
+
+Pick the boat at the top of the panel (or `?boat=420` in the URL). The physics is the same code for both;
+each class is one definition in `src/physics/classes.ts` (hull lines, cockpit, rig, foils, how the kite and
+mainsheet are rigged, where the crew sit, default setup).
+
+| | ISO | 420 |
+|---|---|---|
+| Length × beam | 4.74 × 1.75 m (2.0 m over wings) | 4.20 × 1.63 m |
+| Rigged weight | 114 kg | ≈100 kg |
+| Upwind sail | 14.3 m² | 10.25 m² (7.45 main + 2.8 jib) |
+| Kite | 18.8 m² asymmetric, retracting sprit | 9 m² symmetric, on a pole |
+| Hull | wide, flat aft sections (skiff) | rounder bilge, more V and rocker, narrower transom |
+| Board | daggerboard (slides up) | pivoting centreboard (swings aft) |
+| Mainsheet | aft, off a transom bridle | centre, from a ratchet block on the floor |
+| Trapeze | crew | crew |
+| Wings | optional | none |
+
+What's different on the 420, and why it matters on the water:
+
+- **Symmetric spinnaker on a pole.** The tack sits on the pole end, to windward, and the luff moves with it.
+  **O/I** square the pole back / ease it forward. Auto-trim squares it to the apparent wind
+  (pole angle off the bow ≈ AWA − 90°). In a gybe the pole goes end-for-end through the forestay at
+  hand speed. A symmetric kite is broader and, reaching with the pole on the forestay, can't hold its luff straight,
+  so it loses lift as the apparent wind comes forward of about 110°. That's why the 420 kite reaches less
+  well than the ISO's asymmetric.
+- **Pivoting centreboard.** Raising it swings the blade aft and up into the case: less depth *and* the centre of
+  lateral resistance moves aft (more lee helm), as on the real boat. Fully up, it's all inside the case.
+- **Centre mainsheet.** The block is on the floor right under the boom, so the sheet pulls the boom down hard
+  and can centre it. There's no bridle to adjust.
+- **Less form stability.** GZ peaks at about 0.17 m at 30° (the ISO is about 0.26 m at 25°), and vanishes at about 60°.
+- **Pace.** In 12 kn the sim gives about 5.0 kn upwind (ISO 5.7) and on a 16 kn kite reach about 11.6 kn (ISO 14.1).
+  RYA Portsmouth Yardsticks are about 1105 (420) vs 922 (ISO), so the ratio is in the right place.
+  Absolute reaching speeds share the ISO's likely optimism (see limitations).
 
 ## What's modelled
 
@@ -125,8 +161,9 @@ T tacks or gybes on any level. Touching a sheet key switches auto-trim off, and 
 |---|---|
 | ←/→ | rudder (springs back to centre) |
 | W/S, Q/A, E/D | main, jib, gennaker sheet in/out |
-| G | hoist/drop gennaker |
-| B/N | daggerboard up/down |
+| G | hoist/drop gennaker / spinnaker |
+| O/I | spinnaker pole squared back / eased forward (420) |
+| B/N | daggerboard / centreboard up/down |
 | Z/X | crew out/in |
 | H | auto-hike · **P** autopilot · **T** tack/gybe onto the mirror TWA |
 | R | right a capsized boat |
@@ -145,19 +182,27 @@ All variables are also in the panel on the right. `window.sim` is exposed in the
   speeds in 16 kn+ are probably 15–20% optimistic. The obvious next step is calibrating against logged GPS tracks.
 - Dimensions from public sources: LOA 4.74 m, beam 1.75 m (2.0 m over the wings), hull 100 kg,
   14.3 m² upwind, 18.8 m² gennaker. The main/jib split, rig geometry, foil sizes and hull lines are
-  plausible estimates, not class drawings. Everything is a variable or a constant in `src/physics/boat.ts` / `hull.ts`.
+  plausible estimates, not class drawings. Everything is a variable or a number in `src/physics/classes.ts`.
 - Linear (Airy) waves, no wave breaking on the boat, no spray, no cockpit flooding, no righting procedure
   (R puts it upright, as if you'd done it).
 - The tide is a single harmonic with slack at HW/LW. Real harbours (Chichester included) are messier.
-- Other boats are in the works (420,470,49er) due to there being limited data on the ISO.
+- **420 numbers.** Length, beam, rigged weight and the 10.25 m² upwind total are published figures. The 7.45/2.8 m²
+  main/jib split and the 9 m² spinnaker are the commonly quoted class figures, but I haven't checked them against the
+  current class rules. The hull lines, rig heights, mast position, pole length (1.6 m) and foil sizes are estimates.
+  The mast position was set so the boat carries a touch of weather helm upwind.
+- The spinnaker pole has no mass or windage, and there's no separate guy/sheet load: the guy sets the pole
+  angle and the sheet stops the clew, as for the other sails.
+- Older club 420s sheet from the transom. The sim has the modern centre-mainsheet layout.
+- More boats (470, 49er) are next. Adding one is mostly a new entry in `classes.ts`.
 
 ## Layout
 
 ```
 src/physics/   pure TypeScript physics. No DOM; runs in Node for tests
-  sim.ts         fixed-step loop
+  classes.ts     boat class definitions (ISO, 420): hull, rig, foils, rigging, defaults
+  sim.ts         fixed-step loop (setClass swaps boats)
   boat.ts        rigid body, hull, foils, sails, crew
-  hull.ts        parametric hull, volume cells, skin panels
+  hull.ts        parametric hull (from a class's hull spec), volume cells, skin panels
   coeffs.ts      lift/drag models (foils, soft sails, 0–180°)
   environment.ts weather → densities, tide, wind field
   waves.ts       spectrum, dispersion, orbital velocities

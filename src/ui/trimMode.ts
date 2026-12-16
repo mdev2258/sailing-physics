@@ -1,6 +1,7 @@
 import GUI from 'lil-gui';
 import type { Simulation } from '../physics/sim';
-import { BRIDLE } from '../physics/boat';
+import { applyClassToCtls, type ClassCtls } from './gui';
+import type { BoatClass } from '../physics/classes';
 import { pointOfSail } from '../physics/pointsOfSail';
 
 /**
@@ -17,6 +18,7 @@ export class TrimMode {
   private stwAvg = 0;
   private vmgAvg = 0;
   private best = new Map<string, { stw: number; vmg: number }>();
+  private k: ClassCtls = {};
 
   constructor(private sim: Simulation, private onToggle: (on: boolean) => void) {
     const c = sim.params.controls;
@@ -35,28 +37,30 @@ export class TrimMode {
     const sheets = gui.addFolder('Sheets');
     L(sheets.add(c, 'mainsheet', 0, 1, 0.01).name('Mainsheet  W/S'));
     L(sheets.add(c, 'jibSheet', 0, 1, 0.01).name('Jib sheet  Q/A'));
-    sheets.add(c, 'gennakerHoisted').name('Gennaker hoisted (G)').listen();
-    L(sheets.add(c, 'gennakerSheet', 0, 1, 0.01).name('Gennaker sheet  E/D'));
+    this.k.kiteHoist = sheets.add(c, 'gennakerHoisted').name('Gennaker hoisted (G)').listen();
+    this.k.kiteSheet = L(sheets.add(c, 'gennakerSheet', 0, 1, 0.01).name('Gennaker sheet  E/D'));
+    this.k.pole = L(sheets.add(c, 'poleAft', 0, 1, 0.01).name('Pole: forestay … squared back  I/O'));
 
     const lines = gui.addFolder('Control lines');
     L(lines.add(c, 'downhaul', 0, 1, 0.01).name('Downhaul (cunningham)'));
     L(lines.add(c, 'kicker', 0, 1, 0.01).name('Kicker'));
     L(lines.add(c, 'outhaul', 0, 1, 0.01).name('Outhaul'));
     L(lines.add(c, 'barberHauler', 0, 1, 0.01).name('Jib barber hauler'));
-    L(lines.add(c, 'bridleLengthM', BRIDLE.minLength, BRIDLE.maxLength, 0.01).name('Mainsheet bridle (m)'));
+    this.k.bridle = L(lines.add(c, 'bridleLengthM', 0.9, 1.6, 0.01).name('Mainsheet bridle (m)'));
     L(lines.add(c, 'forestayTension', 0, 1, 0.01).name('Forestay / rig tension'));
 
     const boat = gui.addFolder('Boat');
-    L(boat.add(c, 'boardDown', 0, 1, 0.01).name('Daggerboard down'));
+    this.k.board = L(boat.add(c, 'boardDown', 0, 1, 0.01).name('Daggerboard down'));
     boat.add(sim.params.setup, 'helmMassKg', 30, 120, 1).name('Helm weight (kg)').listen();
     boat.add(sim.params.setup, 'crewMassKg', 30, 120, 1).name('Crew weight (kg)').listen();
-    boat.add(sim.params.setup, 'wings').name('Wings fitted').listen();
+    this.k.wings = boat.add(sim.params.setup, 'wings').name('Wings fitted').listen();
     boat.add(c, 'autoHike').name('Crew hike for me').listen();
     boat.add(c, 'heelTargetDeg', 0, 20, 0.5).name('Heel target (°)');
     boat.add({ reset: () => this.resetBest() }, 'reset').name('Reset best speeds');
 
     gui.hide();
     this.gui = gui;
+    this.setClass(sim.boat.cls);
     this.stats = document.createElement('div');
     this.stats.id = 'trimstats';
     this.stats.hidden = true;
@@ -69,6 +73,9 @@ export class TrimMode {
   }
 
   private resetBest() { this.best.clear(); }
+
+  /** Relabel the class-dependent controls (kite type, board, bridle, wings). */
+  setClass(cls: BoatClass) { applyClassToCtls(this.k, cls); }
 
   nudgeTwa(deg: number) {
     this.ui.twa = Math.min(180, Math.max(35, this.ui.twa + deg));
@@ -107,7 +114,7 @@ export class TrimMode {
     const k = Math.min(1, dt / 2);
     this.stwAvg += (t.stwKn - this.stwAvg) * k;
     this.vmgAvg += (Math.abs(t.vmgKn) - this.vmgAvg) * k;
-    const key = `${Math.round(this.ui.twa / 5) * 5}|${this.sim.params.wind.speedKn}|${this.sim.params.controls.gennakerHoisted}`;
+    const key = `${this.sim.params.boatClass}|${Math.round(this.ui.twa / 5) * 5}|${this.sim.params.wind.speedKn}|${this.sim.params.controls.gennakerHoisted}`;
     const b = this.best.get(key) ?? { stw: 0, vmg: 0 };
     if (this.sim.t > 3) { b.stw = Math.max(b.stw, this.stwAvg); b.vmg = Math.max(b.vmg, this.vmgAvg); }
     this.best.set(key, b);

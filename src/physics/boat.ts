@@ -1,51 +1,20 @@
 import { Matrix3, Quaternion, Vector3 } from 'three';
 import { DEG, G, bearingOf, clamp, interp, lerp, smoothstep, towards, wrap180 } from './math';
-import { CELL_GRID, COCKPIT, HULL, buildCells, buildPanels, hullPoint, keelY, sheerY, type Cell, type Panel } from './hull';
+import { CELL_GRID, Hull, type Cell, type Panel } from './hull';
+import { ISO, type BoatClass } from './classes';
 import { foilCoeffs, sailCoeffs, stripForce, type Coeffs, type FoilSpec, type SailShape } from './coeffs';
 import type { Environment } from './environment';
 import type { BoatSetup, ControlParams } from './params';
 
 type V3 = [number, number, number];
 
-const L = HULL.L;
-const deckAt = (x: number) => sheerY(x / L);
-
-/** Rig & foil geometry in the body frame (metres). Approximate ISO layout. */
-export const RIG = {
-  mastX: 2.85,
-  mastHeight: 6.3, // above deck
-  boomAbove: 0.85,
-  board: { x: 2.7, span: 1.0, chord: 0.3, strips: 5 },
-  rudder: { x: -0.1, span: 0.8, chord: 0.24, strips: 4, maxDeg: 35 },
-  spritLength: 1.15,
-};
-const MAST_DECK_Y = deckAt(RIG.mastX);
 const HEAVE_ADDED = 1.6; // heave added mass / displacement
 
-/** Cockpit layout (shared by physics seats and the 3D model), from the real boat. */
-export { COCKPIT }; // defined with the hull so the buoyancy cells can leave the open cockpit out
-/** Hiking wings: tube frames along the side decks, used with or without. */
-export const WINGS = { x0: 0.95, x1: 2.65, massEachKg: 3.5 };
-/** Half-beam of the gunwale at x (m). */
-export const gunwaleZ = (x: number) => hullPoint(clamp(x / L, 0, 1), 1, 1)[2];
-
-/** Mainsheet bridle: a rope between two transom eyes; the lower mainsheet block runs on it. */
-export const BRIDLE = { x: 0.08, halfSpan: 0.45, minLength: 0.92, maxLength: 1.6 };
-/** How high the block sits above the eyes when it's in the middle of the bridle (m). */
-export function bridleRise(lengthM: number): number {
-  const a = Math.max(lengthM, 2 * BRIDLE.halfSpan) / 2;
-  return Math.sqrt(a * a - BRIDLE.halfSpan * BRIDLE.halfSpan);
+/** Mainsheet bridle (aft-sheeted classes): how high the block sits above the eyes when it's in the middle (m). */
+export function bridleRise(lengthM: number, halfSpan: number): number {
+  const a = Math.max(lengthM, 2 * halfSpan) / 2;
+  return Math.sqrt(a * a - halfSpan * halfSpan);
 }
-
-/** Residuary (wave-making) resistance / weight vs Froude number — light planing dinghy. */
-const RESID_TABLE: ReadonlyArray<readonly [number, number]> = [
-  [0, 0], [0.2, 0.003], [0.3, 0.01], [0.35, 0.018], [0.4, 0.03], [0.45, 0.05], [0.5, 0.072], [0.55, 0.09],
-  [0.6, 0.1], [0.7, 0.1], [0.8, 0.092], [1.0, 0.078], [1.3, 0.068], [2.0, 0.068],
-];
-/** Dynamic (planing) lift / weight vs Froude number. */
-const LIFT_TABLE: ReadonlyArray<readonly [number, number]> = [
-  [0, 0], [0.4, 0], [0.5, 0.05], [0.7, 0.2], [1.0, 0.35], [1.5, 0.45], [3, 0.5],
-];
 
 // ---------- Sails ----------
 
@@ -93,24 +62,37 @@ export class SailRuntime {
     this.axis = [a[0] / len, a[1] / len, a[2] / len];
   }
   rebuild(area: number) {
-    const d = this.def;
     this.area = area;
+    this.layout();
+    const n = this.def.strips;
+    this.alpha = new Array(n).fill(0);
+    this.flow = Array.from({ length: n }, () => [0, 0, 0] as V3);
+    this.depths = new Array(n).fill(0.12);
+  }
+  /** Strip positions, chords and areas from the luff line (keeps everything else). */
+  private layout() {
+    const d = this.def;
     const len = norm(sub(d.p1, d.p0));
     // chord is horizontal aft; strip area = chord × luff segment × sin(angle between them)
     const sinA = Math.sqrt(1 - (this.axis[0] * -1) ** 2);
     const n = d.strips;
     let sum = 0;
     for (let i = 0; i < n; i++) sum += d.shape((i + 0.5) / n);
-    const c0 = area / ((sum / n) * len * sinA);
-    this.strips = [];
+    const c0 = this.area / ((sum / n) * len * sinA);
+    if (this.strips.length !== n) this.strips = Array.from({ length: n }, () => ({ u: 0, p: [0, 0, 0] as V3, chord: 0, area: 0 }));
     for (let i = 0; i < n; i++) {
       const u = (i + 0.5) / n;
       const chord = c0 * d.shape(u);
-      this.strips.push({ u, p: lerp3(d.p0, d.p1, u), chord, area: (chord * len * sinA) / n });
+      const st = this.strips[i];
+      st.u = u; st.p = lerp3(d.p0, d.p1, u); st.chord = chord; st.area = (chord * len * sinA) / n;
     }
-    this.alpha = new Array(n).fill(0);
-    this.flow = Array.from({ length: n }, () => [0, 0, 0] as V3);
-    this.depths = new Array(n).fill(0.12);
+  }
+  /** Move the luff (e.g. a spinnaker tack on the pole end) without losing the sail's state. */
+  moveLuff(p0: V3, p1: V3) {
+    this.def.p0 = p0;
+    this.def.p1 = p1;
+    this.setAxis();
+    this.layout();
   }
   /** Chord unit vector (body frame) at height fraction u. */
   chordDir(u: number, out: V3): V3 {
@@ -129,30 +111,49 @@ export class SailRuntime {
   }
 }
 
-/** Point on the (raked) mast `h` metres above the deck. */
-export function mastPoint(h: number, rakeDeg: number): V3 {
+/** Point on the (raked) mast `h` metres above the deck, for a given class and hull. */
+export function mastPointOf(cls: BoatClass, hull: Hull, h: number, rakeDeg: number): V3 {
   const r = rakeDeg * DEG;
-  return [RIG.mastX - h * Math.sin(r), MAST_DECK_Y + h * Math.cos(r), 0];
+  return [cls.rig.mastX - h * Math.sin(r), hull.deckAt(cls.rig.mastX) + h * Math.cos(r), 0];
 }
 
-function makeSailDefs(rakeDeg: number): SailDef[] {
-  const mp = (h: number) => mastPoint(h, rakeDeg);
-  const tackY = deckAt(L - 0.15) + 0.08;
-  const hounds = mp(4.6);
-  const genHead = mp(5.8);
+/** Spinnaker tack: end of the pole, swung `poleRad` off the bow (+ = to starboard). */
+export function poleEndOf(cls: BoatClass, hull: Hull, poleRad: number, rakeDeg: number): V3 {
+  const k = cls.rig.kite;
+  if (k.kind !== 'sym') return [hull.L, hull.deckAt(hull.L), 0];
+  const m = mastPointOf(cls, hull, k.poleH, rakeDeg);
+  return [m[0] + k.poleLength * Math.cos(poleRad), m[1], k.poleLength * Math.sin(poleRad)];
+}
+
+function makeSailDefs(cls: BoatClass, hull: Hull, rakeDeg: number, poleRad = 0): SailDef[] {
+  const L = hull.L, rig = cls.rig;
+  const mp = (h: number) => mastPointOf(cls, hull, h, rakeDeg);
+  const tackX = L - rig.jibTackBack;
+  const tackY = hull.deckAt(tackX) + 0.08;
+  const hounds = mp(rig.houndsH);
+  const genHead = mp(rig.kiteHeadH);
+  // swing inertia scales roughly with the sail (and boom) size; the ISO's numbers are the reference
+  const sz = (a: number, ref: number) => a / ref;
+  const kite: SailDef = rig.kite.kind === 'asym'
+    ? {
+      name: 'gennaker', p0: [L + rig.kite.spritLength, tackY + 0.05, 0], p1: [genHead[0] + 0.12, genHead[1], 0], strips: 6,
+      shape: (u) => 0.2 + 0.8 * Math.sqrt(Math.max(0, 1 - u * u)), inertia: 1.5 * sz(cls.setup.gennakerAreaM2, 18.8), stopDeg: 125, sheetRange: [110, 20], ceFrac: 0.45,
+    }
+    : {
+      // symmetric: luff and leech alike, tack on the pole end to windward, head just above the hounds
+      name: 'gennaker', p0: poleEndOf(cls, hull, poleRad, rakeDeg), p1: [genHead[0] + 0.1, genHead[1], 0], strips: 6,
+      shape: (u) => 0.25 + 0.75 * Math.sqrt(Math.max(0, 1 - u * u)), inertia: 1.5 * sz(cls.setup.gennakerAreaM2, 18.8), stopDeg: 150, sheetRange: [120, 25], ceFrac: 0.45,
+    };
   return [
     {
-      name: 'main', p0: mp(RIG.boomAbove), p1: mp(RIG.mastHeight), strips: 6,
-      shape: (u) => 0.15 + 0.85 * Math.sqrt(Math.max(0, 1 - u * u)), inertia: 6, stopDeg: 88, sheetRange: [85, 3], ceFrac: 0.42,
+      name: 'main', p0: mp(rig.boomAbove), p1: mp(rig.mastHeight), strips: 6,
+      shape: (u) => 0.15 + 0.85 * Math.sqrt(Math.max(0, 1 - u * u)), inertia: 6 * sz(cls.setup.mainAreaM2, 10.4), stopDeg: 88, sheetRange: [85, 3], ceFrac: 0.42,
     },
     {
-      name: 'jib', p0: [L - 0.15, tackY, 0], p1: [hounds[0] + 0.05, hounds[1], 0], strips: 4,
-      shape: (u) => 0.05 + 0.95 * (1 - u), inertia: 0.8, stopDeg: 75, sheetRange: [60, 10], ceFrac: 0.4,
+      name: 'jib', p0: [tackX, tackY, 0], p1: [hounds[0] + 0.05, hounds[1], 0], strips: 4,
+      shape: (u) => 0.05 + 0.95 * (1 - u), inertia: 0.8 * sz(cls.setup.jibAreaM2, 3.9), stopDeg: 75, sheetRange: [60, 10], ceFrac: 0.4,
     },
-    {
-      name: 'gennaker', p0: [L + RIG.spritLength, tackY + 0.05, 0], p1: [genHead[0] + 0.12, genHead[1], 0], strips: 6,
-      shape: (u) => 0.2 + 0.8 * Math.sqrt(Math.max(0, 1 - u * u)), inertia: 1.5, stopDeg: 125, sheetRange: [110, 20], ceFrac: 0.45,
-    },
+    kite,
   ];
 }
 
@@ -196,6 +197,7 @@ export class Boat {
   rudder = 0; // radians, actual
   board = 1; // fraction down, actual
   genHoist = 0;
+  pole = 0; // spinnaker pole angle off the bow, radians (+ = to starboard), actual
   side = 1; // +1 crew on starboard (windward = starboard)
   helm = new Vector3();
   crew = new Vector3();
@@ -220,17 +222,30 @@ export class Boat {
   private air = new Float64Array(3);
   private cf: Coeffs = { cl: 0, cd: 0 };
 
-  constructor(public setup: BoatSetup) {
-    this.cells = buildCells();
+  readonly hull: Hull;
+  readonly L: number;
+  /** Immersed board geometry this step (body frame): top and bottom of the wetted part, lateral area. */
+  boardGeo = { top: [0, 0, 0] as V3, tip: [0, 0, 0] as V3, span: 0, rakeRad: 0 };
+
+  constructor(public setup: BoatSetup, public readonly cls: BoatClass = ISO) {
+    this.hull = new Hull(cls.hull);
+    this.L = this.hull.L;
+    this.cells = this.hull.buildCells();
     this.etaCol = new Float64Array(CELL_GRID.ns * CELL_GRID.nz);
-    this.panels = buildPanels();
-    const defs = makeSailDefs(setup.mastRakeDeg);
+    this.panels = this.hull.buildPanels();
+    const defs = makeSailDefs(cls, this.hull, setup.mastRakeDeg);
     this.sails = [new SailRuntime(defs[0], setup.mainAreaM2), new SailRuntime(defs[1], setup.jibAreaM2), new SailRuntime(defs[2], setup.gennakerAreaM2)];
   }
 
   get main() { return this.sails[0]; }
   get jib() { return this.sails[1]; }
   get gennaker() { return this.sails[2]; }
+
+  /** Point on the (raked) mast `h` metres above the deck (body frame). */
+  mastPoint(h: number): V3 { return mastPointOf(this.cls, this.hull, h, this.setup.mastRakeDeg); }
+  deckAt(x: number): number { return this.hull.deckAt(x); }
+  /** Wings only exist on classes that have them. */
+  get wingsOn(): boolean { return !!this.cls.wings && this.setup.wings; }
 
   // ----- frame helpers -----
   private updateR() {
@@ -282,16 +297,16 @@ export class Boat {
 
   // ----- mass properties -----
   private massProps() {
-    const s = this.setup;
+    const s = this.setup, ms = this.cls.mass, W = this.cls.wings;
     const items: Array<{ m: number; p: V3; k: V3 }> = [
-      { m: s.hullMassKg, p: [0.42 * L, 0.24, 0], k: [0.45, 1.3, 1.25] },
-      { m: s.rigMassKg, p: [RIG.mastX, MAST_DECK_Y + 2.6, 0], k: [1.8, 0.2, 1.8] },
+      { m: s.hullMassKg, p: [ms.hullCgS * this.L, ms.hullCgY, 0], k: ms.hullK },
+      { m: s.rigMassKg, p: this.mastPoint(ms.rigCgH), k: [1.8, 0.2, 1.8] },
       { m: s.helmMassKg, p: [this.helm.x, this.helm.y, this.helm.z], k: [0.3, 0.3, 0.3] },
       { m: s.crewMassKg, p: [this.crew.x, this.crew.y, this.crew.z], k: [0.3, 0.3, 0.3] },
     ];
-    if (s.wings) {
-      const xm = (WINGS.x0 + WINGS.x1) / 2;
-      for (const sd of [-1, 1]) items.push({ m: WINGS.massEachKg, p: [xm, deckAt(xm), sd * (gunwaleZ(xm) + s.wingWidthM / 2)], k: [0.1, 0.5, 0.5] });
+    if (W && s.wings) {
+      const xm = (W.x0 + W.x1) / 2;
+      for (const sd of [-1, 1]) items.push({ m: W.massEachKg, p: [xm, this.deckAt(xm), sd * (this.hull.gunwaleZ(xm) + s.wingWidthM / 2)], k: [0.1, 0.5, 0.5] });
     }
     let m = 0, cx = 0, cy = 0, cz = 0;
     for (const it of items) { m += it.m; cx += it.m * it.p[0]; cy += it.m * it.p[1]; cz += it.m * it.p[2]; }
@@ -319,8 +334,42 @@ export class Boat {
 
   /** Where the hiking rail is at x: the gunwale, or the wing edge with wings on. */
   railZ(x: number): number {
-    const w = this.setup.wings && x > WINGS.x0 - 0.1 && x < WINGS.x1 + 0.1 ? this.setup.wingWidthM : 0;
-    return gunwaleZ(x) + w;
+    const W = this.cls.wings;
+    const w = W && this.setup.wings && x > W.x0 - 0.1 && x < W.x1 + 0.1 ? this.setup.wingWidthM : 0;
+    return this.hull.gunwaleZ(x) + w;
+  }
+
+  /** Pole angle off the bow the guy is asking for (radians, unsigned). */
+  poleTargetRad(c: ControlParams): number {
+    const k = this.cls.rig.kite;
+    return k.kind === 'sym' ? lerp(k.minDeg, k.maxDeg, clamp(c.poleAft, 0, 1)) * DEG : 0;
+  }
+
+  /**
+   * Where the wetted part of the board is (body frame). A daggerboard slides straight up; a
+   * centreboard pivots near the top of its case, so raising it swings the blade aft and up:
+   * less depth, the centre of lateral resistance moves aft, and it's all inside the case at 0.
+   */
+  updateBoardGeo() {
+    const RB = this.cls.board, g = this.boardGeo, h = this.hull;
+    const keel = h.keelY(RB.x / this.L);
+    const b = clamp(this.board, 0, 1);
+    if (!RB.pivot) {
+      g.span = RB.span * b; g.rakeRad = 0;
+      g.top = [RB.x, keel, 0]; g.tip = [RB.x, keel - g.span, 0];
+      return g;
+    }
+    const blade = RB.span + RB.caseH; // pivot to tip
+    const thMax = Math.acos(RB.caseH / blade); // past this, the whole blade is in the case
+    const th = (1 - b) * thMax;
+    const r0 = RB.caseH / Math.cos(th); // distance down the blade to where it leaves the case
+    const px = RB.x, py = keel + RB.caseH;
+    const s = Math.sin(th), co = Math.cos(th);
+    g.rakeRad = th;
+    g.span = Math.max(0, blade - r0);
+    g.top = [px - r0 * s, py - r0 * co, 0];
+    g.tip = [px - blade * s, py - blade * co, 0];
+    return g;
   }
 
   /**
@@ -330,20 +379,21 @@ export class Boat {
   private crewTargets(c: ControlParams): { helm: V3; crew: V3 } {
     const s = this.side;
     const seat = (x: number, lam: number, trap: boolean): V3 => {
-      const deck = deckAt(x);
+      const deck = this.deckAt(x);
       const rail = this.railZ(x);
       const sit = rail - 0.08; // hips on the edge
       if (lam <= 0.5) {
         const a = Math.abs(lam) * 2;
         // on the side deck at the edge, or down on the cockpit floor near the centreline
-        return [x, lerp(COCKPIT.floorY + 0.3, deck + 0.28, smoothstep(0.2, 0.8, a)), s * lam * 2 * sit];
+        return [x, lerp(this.hull.cockpit.floorY + 0.3, deck + 0.28, smoothstep(0.2, 0.8, a)), s * lam * 2 * sit];
       }
       const h = (lam - 0.5) * 2;
       return trap ? [x, deck + 0.3 - 0.05 * h, s * (sit + 0.95 * h)] : [x, deck + 0.28 - 0.18 * h, s * (sit + 0.55 * h)];
     };
+    const k = this.cls.crew;
     return {
-      helm: seat(clamp(1.45 + c.helmFwd, 0.4, 2.6), clamp(c.helmOut, -0.5, 1), false),
-      crew: seat(clamp(2.15 + c.crewFwd, 1.0, 3.4), clamp(c.crewOut, -0.5, 1), true),
+      helm: seat(clamp(k.helmX + c.helmFwd, ...k.helmRange), clamp(c.helmOut, -0.5, 1), false),
+      crew: seat(clamp(k.crewX + c.crewFwd, ...k.crewRange), clamp(c.crewOut, -0.5, 1), true),
     };
   }
 
@@ -366,8 +416,9 @@ export class Boat {
       this.helm.set(...t.helm); this.crew.set(...t.crew);
       this.board = c.boardDown;
       this.genHoist = c.gennakerHoisted ? 1 : 0;
+      this.pole = this.side * this.poleTargetRad(c);
     } else {
-      this.helm.set(1.45, 0.73, this.side * 0.98); this.crew.set(2.15, 0.75, this.side * 0.98);
+      this.helm.set(this.cls.crew.helmX, 0.73, this.side * 0.98); this.crew.set(this.cls.crew.crewX, 0.75, this.side * 0.98);
     }
     this.cgBody.copy(this.massProps());
     // float with the keel ~0.11 m below the surface
@@ -396,14 +447,16 @@ export class Boat {
     const setupKey = `${su.mainAreaM2}|${su.jibAreaM2}|${su.gennakerAreaM2}|${su.mastRakeDeg}`;
     if (setupKey !== this.setupKey) {
       this.setupKey = setupKey;
-      const defs = makeSailDefs(su.mastRakeDeg);
+      const defs = makeSailDefs(this.cls, this.hull, su.mastRakeDeg, this.pole);
       const areas = [su.mainAreaM2, su.jibAreaM2, su.gennakerAreaM2];
       this.sails.forEach((sl, i) => { sl.def = defs[i]; sl.setAxis(); sl.rebuild(areas[i]); });
     }
     this.updateR();
 
     // ---- actuators: finite rates, like real hands ----
-    const rudCmd = clamp(c.rudderDeg, -RIG.rudder.maxDeg, RIG.rudder.maxDeg) * DEG;
+    const L = this.L;
+    const RB = this.cls.board, RR = this.cls.rudder;
+    const rudCmd = clamp(c.rudderDeg, -RR.maxDeg, RR.maxDeg) * DEG;
     this.rudder += clamp(rudCmd - this.rudder, -150 * DEG * dt, 150 * DEG * dt);
     this.board += clamp(clamp(c.boardDown, 0, 1) - this.board, -0.5 * dt, 0.5 * dt);
     this.genHoist += clamp((c.gennakerHoisted ? 1 : 0) - this.genHoist, -dt / 2.5, dt / 3);
@@ -412,6 +465,16 @@ export class Boat {
       if (this.main.angle > 4 * DEG) this.side = -1;
       else if (this.main.angle < -4 * DEG) this.side = 1;
     } else this.side = c.side === 'starboard' ? 1 : -1;
+    // Spinnaker pole: on the windward side (the crew's), swung aft by the guy; it goes end-for-end
+    // through the forestay in a gybe at the speed a crew can manage.
+    if (this.cls.rig.kite.kind === 'sym') {
+      const target = this.genHoist > 0.02 ? this.side * this.poleTargetRad(c) : 0;
+      this.pole += clamp(target - this.pole, -80 * DEG * dt, 80 * DEG * dt);
+      if (this.genHoist > 0.02) {
+        const g = this.gennaker;
+        g.moveLuff(poleEndOf(this.cls, this.hull, this.pole, su.mastRakeDeg), g.def.p1);
+      }
+    }
     const tg = this.crewTargets(c);
     moveToward(this.helm, tg.helm, 1.2 * dt);
     moveToward(this.crew, tg.crew, 1.2 * dt);
@@ -526,7 +589,7 @@ export class Boat {
     if (subFrac > 0.01) {
       const thetaOpt = 1.5 * DEG * smoothstep(0.4, 0.9, fn);
       const penalty = 1 + 1.5 * Math.sin(heel) ** 2 + 30 * (pitch - thetaOpt) ** 2;
-      const rr = W * interp(RESID_TABLE, fn) * penalty * subFrac * (u < 0 ? 1.5 : 1);
+      const rr = W * interp(this.cls.resid, fn) * penalty * subFrac * (u < 0 ? 1.5 : 1);
       fb[0] = -Math.sign(u) * rr; fb[1] = 0; fb[2] = 0;
       this.toWorldDir(fb, fw);
       this.addForce(cb[0], cb[1], cb[2], fw[0], fw[1], fw[2]);
@@ -536,9 +599,9 @@ export class Boat {
         // bow-up adds lift further aft — this is where a planing hull gets its pitch stiffness.
         const dTrim = (pitch - thetaOpt) / DEG;
         const trimFactor = clamp(1 + dTrim / 12, 0.5, 1.3);
-        planingLift = W * interp(LIFT_TABLE, fn) * Math.cos(heel) ** 2 * subFrac * trimFactor;
+        planingLift = W * interp(this.cls.lift, fn) * Math.cos(heel) ** 2 * subFrac * trimFactor;
         const xl = L * clamp(0.38 - 0.035 * dTrim, 0.25, 0.65);
-        this.toWorldPoint([xl, keelY(xl / L), 0], p);
+        this.toWorldPoint([xl, this.hull.keelY(xl / L), 0], p);
         this.toWorldDir([0, planingLift, 0], fw);
         this.addForce(p[0], p[1], p[2], fw[0], fw[1], fw[2]);
       }
@@ -557,12 +620,16 @@ export class Boat {
     }
     forces.hull = { at: cb, f: [hullFx, hullFy, hullFz] };
 
-    // ---- foils: daggerboard + rudder (strip theory) ----
-    const foil = (xs: number, yTop: number, span: number, chord: number, n: number, chordDir: V3, spec: FoilSpec, arrow: ForceArrow, downwash = 0) => {
+    // ---- foils: board + rudder (strip theory) ----
+    // Strips run from `top` along the unit vector `dir` (down the blade).
+    const sp: V3 = [0, 0, 0];
+    const foil = (top: V3, dir: V3, span: number, chord: number, n: number, chordDir: V3, spec: FoilSpec, arrow: ForceArrow, downwash = 0) => {
       const ds = span / n;
       let sx = 0, sy = 0, sz = 0, mx = 0, my = 0, mz = 0, tot = 0;
       for (let i = 0; i < n; i++) {
-        this.toWorldPoint([xs, yTop - (i + 0.5) * ds, 0], p);
+        const r = (i + 0.5) * ds;
+        sp[0] = top[0] + dir[0] * r; sp[1] = top[1] + dir[1] * r; sp[2] = top[2] + dir[2] * r;
+        this.toWorldPoint(sp, p);
         if (p[1] > amp) continue;
         const eta = env.water(p[0], p[1], p[2], t, wv);
         const depth = eta - p[1];
@@ -572,8 +639,8 @@ export class Boat {
         tmp[0] = wv[0] - v[0]; tmp[1] = wv[1] - v[1]; tmp[2] = wv[2] - v[2];
         this.toBodyDir(tmp, vb);
         vb[2] += downwash * vSway; // sits in the board's downwash: sees less of the leeway
-        stripForce(vb, [0, 1, 0], chordDir, 0.5 * rhoW * chord * ds * immersion, (a, o) => foilCoeffs(a, spec, o), this.cf, fb);
-        latF += fb[2]; latX += fb[2] * xs; latY += fb[2] * (yTop - (i + 0.5) * ds);
+        stripForce(vb, dir, chordDir, 0.5 * rhoW * chord * ds * immersion, (a, o) => foilCoeffs(a, spec, o), this.cf, fb);
+        latF += fb[2]; latX += fb[2] * sp[0]; latY += fb[2] * sp[1];
         this.toWorldDir(fb, fw);
         this.addForce(p[0], p[1], p[2], fw[0], fw[1], fw[2]);
         sx += fw[0]; sy += fw[1]; sz += fw[2];
@@ -582,18 +649,19 @@ export class Boat {
       }
       arrow.f = [sx, sy, sz];
       if (tot > 0) arrow.at = [mx / tot, my / tot, mz / tot];
-      else { this.toWorldPoint([xs, yTop - span / 2, 0], p); arrow.at = [p[0], p[1], p[2]]; }
+      else { this.toWorldPoint([top[0] + (dir[0] * span) / 2, top[1] + (dir[1] * span) / 2, 0], p); arrow.at = [p[0], p[1], p[2]]; }
     };
-    const bSpan = RIG.board.span * this.board;
-    const bTop = keelY(RIG.board.x / L);
+    const bg = this.updateBoardGeo();
+    const bSpan = bg.span;
+    const bDir: V3 = [-Math.sin(bg.rakeRad), -Math.cos(bg.rakeRad), 0];
     if (bSpan > 0.02) {
-      foil(RIG.board.x, bTop, bSpan, RIG.board.chord, RIG.board.strips, [-1, 0, 0],
-        { ar: Math.max(0.4, (2 * bSpan) / RIG.board.chord), clMax: 1.1, stall: 13 * DEG, cd0: 0.01, cn: 1.8 }, forces.board);
+      foil(bg.top, bDir, bSpan, RB.chord, RB.strips, [-1, 0, 0],
+        { ar: Math.max(0.4, (2 * bSpan) / RB.chord), clMax: RB.clMax, stall: 13 * DEG, cd0: 0.01, cn: 1.8 }, forces.board);
     }
     const rd = this.rudder;
-    foil(RIG.rudder.x, 0.05, RIG.rudder.span, RIG.rudder.chord, RIG.rudder.strips, [-Math.cos(rd), 0, Math.sin(rd)],
-      { ar: (1.6 * RIG.rudder.span) / RIG.rudder.chord, clMax: 1.05, stall: 14 * DEG, cd0: 0.011, cn: 1.8 }, forces.rudder,
-      0.5 * clamp(bSpan / RIG.board.span, 0, 1));
+    foil([RR.x, 0.05, 0], [0, -1, 0], RR.span, RR.chord, RR.strips, [-Math.cos(rd), 0, Math.sin(rd)],
+      { ar: (1.6 * RR.span) / RR.chord, clMax: 1.05, stall: 14 * DEG, cd0: 0.011, cn: 1.8 }, forces.rudder,
+      0.5 * clamp(bSpan / RB.span, 0, 1));
 
     // ---- sails ----
     this.updateSailShapes(c);
@@ -609,6 +677,8 @@ export class Boat {
     const slot = sameSide ? (1 - this.genHoist) * smoothstep(125, 85, Math.abs(this.tel.awaDeg)) : 0;
     const headMain = 6 * DEG * clamp(this.jib.clMid, 0, 1.6) * 0.6 * slot;
     const liftJib = 3 * DEG * clamp(this.main.clMid, 0, 1.6) * slot;
+    const symKite = this.cls.rig.kite.kind === 'sym';
+    const symCl = 0.85 * lerp(0.7, 1, smoothstep(75, 115, Math.abs(this.tel.awaDeg)));
     for (const sail of this.sails) {
       const isGen = sail.def.name === 'gennaker';
       // interference: with the kite up the jib sits in its wake and the main in its downwash
@@ -659,8 +729,13 @@ export class Boat {
           this.toBodyDir(tmp, vb);
           vb[0] -= relB[0]; vb[1] -= relB[1]; vb[2] -= relB[2];
           const kite = sail.def.name === 'gennaker';
-          // kite: max lift ≈1.4, in line with published asymmetric-spinnaker coefficients (ORC VPP)
-          const shape: SailShape = { depth: sail.depths[i], luffTol: sail.luffTol, ar: kite ? 3.2 : 5.5, cd0: kite ? 0.06 : 0.03, clScale: kite ? 0.85 : 1 };
+          // kite: max lift ≈1.4, in line with published asymmetric-spinnaker coefficients (ORC VPP).
+          // A symmetric kite is broader (lower aspect ratio) and, reaching with the pole on the forestay,
+          // its luff can't be held straight: it loses lift as the wind comes forward of about 110°.
+          const shape: SailShape = kite
+            ? (symKite ? { depth: sail.depths[i], luffTol: sail.luffTol, ar: 2.6, cd0: 0.07, clScale: symCl }
+              : { depth: sail.depths[i], luffTol: sail.luffTol, ar: 3.2, cd0: 0.06, clScale: 0.85 })
+            : { depth: sail.depths[i], luffTol: sail.luffTol, ar: 5.5, cd0: 0.03, clScale: 1 };
           const fa = [0, 0, 0];
           // camber bulges towards the side the clew has swung to
           cross(sail.axis, cdir, camber);
@@ -728,14 +803,15 @@ export class Boat {
       const k = 0.5 * rhoA * cda * sp;
       this.addForce(p[0], p[1], p[2], k * ax, k * ay, k * az);
     };
-    windage(0.5 * L, 0.7, 0, 0.5);
+    windage(0.5 * L, this.hull.deckAt(0.5 * L) + 0.25, 0, 0.5 * (L * this.hull.B) / (4.74 * 1.75));
     windage(this.helm.x, this.helm.y + 0.2, this.helm.z, 0.3);
     windage(this.crew.x, this.crew.y + 0.2, this.crew.z, 0.35);
 
     // ---- wings dragging in the water when heeled hard (open tube frames: drag only) ----
-    if (this.setup.wings) {
-      for (const sd of [-1, 1]) for (const xw of [WINGS.x0 + 0.2, (WINGS.x0 + WINGS.x1) / 2, WINGS.x1 - 0.2]) {
-        this.toWorldPoint([xw, deckAt(xw), sd * this.railZ(xw)], p);
+    const WG = this.cls.wings;
+    if (WG && this.setup.wings) {
+      for (const sd of [-1, 1]) for (const xw of [WG.x0 + 0.2, (WG.x0 + WG.x1) / 2, WG.x1 - 0.2]) {
+        this.toWorldPoint([xw, this.deckAt(xw), sd * this.railZ(xw)], p);
         if (p[1] > amp + 0.05) continue;
         const eta = env.water(p[0], p[1], p[2], t, wv);
         const wet = smoothstep(-0.03, 0.08, eta - p[1]);
@@ -749,18 +825,18 @@ export class Boat {
     }
 
     // ---- mast in the water (capsize): buoyancy of the sealed spar + cylinder drag ----
-    const mastSeg = RIG.mastHeight / 6;
+    const mastSeg = this.cls.rig.mastHeight / 6, mastR = this.cls.rig.mastRadius;
     for (let i = 0; i < 6; i++) {
-      this.toWorldPoint(mastPoint((i + 0.5) * mastSeg, this.setup.mastRakeDeg), p);
+      this.toWorldPoint(this.mastPoint((i + 0.5) * mastSeg), p);
       if (p[1] > amp + 0.1) continue;
       const eta = env.water(p[0], p[1], p[2], t, wv);
       const wet = smoothstep(-0.04, 0.04, eta - p[1]);
       if (wet <= 0) continue;
-      const vol = Math.PI * 0.035 * 0.035 * mastSeg;
+      const vol = Math.PI * mastR * mastR * mastSeg;
       this.pointVel(p, v);
       const rx = v[0] - wv[0], ry = v[1] - wv[1], rz = v[2] - wv[2];
       const sp = Math.hypot(rx, ry, rz);
-      const k = -0.5 * rhoW * 1.2 * 0.07 * mastSeg * sp * wet;
+      const k = -0.5 * rhoW * 1.2 * 2 * mastR * mastSeg * sp * wet;
       this.addForce(p[0], p[1], p[2], k * rx, k * ry + rhoW * G * vol * wet, k * rz);
     }
 
@@ -778,15 +854,15 @@ export class Boat {
       const fr = (0.5 * n) / Math.max(vh, 0.05);
       this.addForce(p[0], p[1], p[2], -fr * v[0], n, -fr * v[2]);
     };
-    contact([RIG.board.x, bTop - bSpan, 0]);
-    contact([RIG.rudder.x, 0.05 - RIG.rudder.span, 0]);
-    for (const s of [0.1, 0.35, 0.6, 0.85]) contact([s * L, keelY(s), 0]);
+    if (bSpan > 0.02) contact(bg.tip);
+    contact([RR.x, 0.05 - RR.span, 0]);
+    for (const s of [0.1, 0.35, 0.6, 0.85]) contact([s * L, this.hull.keelY(s), 0]);
 
     // ---- integrate (semi-implicit Euler), with added mass ----
     const mDisp = rhoW * vSub;
     const foilAdd = (span: number, chord: number) => rhoW * Math.PI * (chord / 2) ** 2 * span;
-    const aBoard = foilAdd(bSpan, RIG.board.chord);
-    const aRud = foilAdd(RIG.rudder.span, RIG.rudder.chord);
+    const aBoard = foilAdd(bSpan, RB.chord);
+    const aRud = foilAdd(RR.span, RR.chord);
     // Added mass: a flat planing hull heaving or pitching has to shove a lot of water with it
     // (strip theory for flat sections gives several × displacement); 1.6× is on the conservative side.
     const add = [0.05 * mDisp, HEAVE_ADDED * mDisp, 0.4 * mDisp + aBoard + aRud];
@@ -805,8 +881,9 @@ export class Boat {
     const munk = 0.8 * (0.4 * mDisp - 0.05 * mDisp) * u * vSway;
     tb[1] += munk;
     const I = this.inertia;
-    const dB = RIG.board.x - this.cgBody.x, dR = RIG.rudder.x - this.cgBody.x;
-    const zB = this.cgBody.y - (bTop - bSpan / 2);
+    const bMidX = (bg.top[0] + bg.tip[0]) / 2, bMidY = (bg.top[1] + bg.tip[1]) / 2;
+    const dB = bMidX - this.cgBody.x, dR = RR.x - this.cgBody.x;
+    const zB = this.cgBody.y - bMidY;
     const Ieff = I.clone();
     const e = Ieff.elements; // column-major, symmetric here
     e[0] += 0.15 * mDisp * 0.25 + aBoard * zB * zB + aRud * 0.3 * 0.3;
@@ -828,12 +905,12 @@ export class Boat {
     this.toWorldDir([this.cgBody.x, this.cgBody.y, this.cgBody.z], o);
     this.origin.set(this.pos.x - o[0], this.pos.y - o[1], this.pos.z - o[2]);
 
-    this.centresUpdate(dt, cb, bF, forces.sails, latF, latX, latY, munk, bSpan);
+    this.centresUpdate(dt, cb, bF, forces.sails, latF, latX, latY, munk);
     this.tel = this.telemetry(env, t, forces, { wetted, vSub, planingLift, grounded, fn });
     this.tel.centres = this.centres;
   }
 
-  private centresUpdate(dt: number, cb: V3, buoy: number, sails: ForceArrow, latF: number, latX: number, latY: number, munk: number, bSpan: number) {
+  private centresUpdate(dt: number, cb: V3, buoy: number, sails: ForceArrow, latF: number, latX: number, latY: number, munk: number) {
     const R = this.R;
     const c = this.centres;
     c.cg = [this.pos.x, this.pos.y, this.pos.z];
@@ -851,7 +928,7 @@ export class Boat {
     const k = Math.min(1, dt / 1.0);
     const f = this.latFilt;
     f[0] += (latF - f[0]) * k; f[1] += (latX - munk - f[1]) * k; f[2] += (latY - f[2]) * k;
-    this.clrBody = Math.abs(f[0]) > 60 ? [clamp(f[1] / f[0], -0.3, L), clamp(f[2] / f[0], -1.2, 0.3), 0] : null;
+    this.clrBody = Math.abs(f[0]) > 60 ? [clamp(f[1] / f[0], -0.3, this.L), clamp(f[2] / f[0], -1.2, 0.3), 0] : null;
     c.clr = this.clrBody ? world(this.clrBody) : null;
     // GZ: horizontal gap between the weight acting down through G and buoyancy acting up through B,
     // measured athwartships; positive when it rights the boat.
@@ -881,8 +958,9 @@ export class Boat {
       const p = world([cell.x, cell.y, cell.z]);
       if (p[1] < 0) { const a = (2 * cell.hx * 2 * cell.hy) / CELL_GRID.nz; aL += a; xL += a * cell.x; }
     }
-    const aB = RIG.board.chord * bSpan, aR = RIG.rudder.chord * RIG.rudder.span;
-    aL += aB + aR; xL += aB * RIG.board.x + aR * RIG.rudder.x;
+    const RB = this.cls.board, RR = this.cls.rudder, bg = this.boardGeo;
+    const aB = RB.chord * bg.span, aR = RR.chord * RR.span;
+    aL += aB + aR; xL += aB * ((bg.top[0] + bg.tip[0]) / 2) + aR * RR.x;
     c.geoLeadM = aS > 0 && aL > 0 ? xS / aS - xL / aL : 0;
   }
 
@@ -898,8 +976,10 @@ export class Boat {
     // --- Main ---
     const m = this.main;
     const sheetPull = smoothstep(0.55, 1.0, c.mainsheet); // how hard the sheet is on
-    const rise = bridleRise(c.bridleLengthM);
-    // A long bridle lifts the block, so the sheet pulls the boom in more than down: less leech tension.
+    const ms = this.cls.mainsheet;
+    // Bridle: a long one lifts the block, so the sheet pulls the boom in more than down (less leech tension).
+    // Centre mainsheet: the block is on the floor right under the boom, so the sheet pulls straight down.
+    const rise = ms.kind === 'bridle' ? bridleRise(clamp(c.bridleLengthM, ms.minLength, ms.maxLength), ms.halfSpan) : 0;
     const sheetLeech = sheetPull * clamp(1.15 - 1.4 * rise, 0.35, 1);
     // The kicker holds the leech at any boom angle; the two add (they pull on the same boom).
     const leech = 1 - (1 - sheetLeech) * (1 - kicker);
@@ -921,7 +1001,7 @@ export class Boat {
         0.04, 0.2);
     });
     // A tight, short bridle is a straight line: the block slides to leeward and the boom can't centre.
-    const minBoom = 2 + 10 * Math.exp(-rise / 0.07);
+    const minBoom = ms.kind === 'bridle' ? 2 + 10 * Math.exp(-rise / 0.07) : 2;
     m.sheetLimit = lerp(m.def.sheetRange[0], minBoom, ctl(c.mainsheet)) * DEG;
 
     // --- Jib ---
@@ -941,7 +1021,8 @@ export class Boat {
     g.twistDeg = 8 + 12 * (1 - c.gennakerSheet);
     g.luffTol = 8 * DEG;
     g.depths.fill(0.17);
-    g.sheetLimit = lerp(g.def.sheetRange[0], g.def.sheetRange[1], ctl(c.gennakerSheet)) * DEG;
+    // A symmetric kite's clew goes further round as the pole squares back.
+    g.sheetLimit = lerp(g.def.sheetRange[0], g.def.sheetRange[1], ctl(c.gennakerSheet)) * DEG + 0.8 * Math.abs(this.pole);
   }
 
   telemetry(env: Environment, t: number, forces: Telemetry['forces'],
@@ -980,7 +1061,7 @@ export class Boat {
 
   private lowestDraft(env: Environment, t: number): number {
     const p = [0, 0, 0];
-    this.toWorldPoint([0.35 * L, keelY(0.35), 0], p);
+    this.toWorldPoint([0.35 * this.L, this.hull.keelY(0.35), 0], p);
     return env.waves.elevation(p[0], p[2], t) - p[1];
   }
 }
