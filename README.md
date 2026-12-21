@@ -207,7 +207,11 @@ src/physics/   pure TypeScript physics. No DOM; runs in Node for tests
   environment.ts weather → densities, tide, wind field
   waves.ts       spectrum, dispersion, orbital velocities
   assist.ts      auto-hike / auto-trim / autopilot
-src/render/    three.js: GPU water (same wave components as physics), boat, sails, crew
+src/render/    three.js
+  water.ts       GPU sea (same wave components as physics), wind ripples, whitecaps, wake/slick, bow wave
+  sky.ts         physical sky + drifting cumulus; captured to a cube map the sea and boat reflect
+  boatView.ts    hull, rigging, sheets, sails, crew (everything casts shadows)
+  sailTextures.ts sail cloth: seams, battens, tell-tales, window, class mark and sail number
 src/ui/        lil-gui variables panel, HUD instruments
 tests/         vitest physics checks
 ```

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Sky } from 'three/examples/jsm/objects/Sky.js';
+import { SkyDome } from './render/sky';
 import { Simulation } from './physics/sim';
 import { DEG, clamp, towards, wrap180, wrap360 } from './physics/math';
 import { applyAssistLevel, defaultParams, type AssistLevel } from './physics/params';
@@ -30,7 +30,10 @@ const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.55;
+// the physical sky is bright (HDR); expose for it, so the sea and sky keep their colour
+renderer.toneMappingExposure = 0.32;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
 document.getElementById('app')!.appendChild(renderer.domElement);
 const labels = new CSS2DRenderer();
 labels.setSize(window.innerWidth, window.innerHeight);
@@ -46,11 +49,17 @@ controls.maxPolarAngle = Math.PI * 0.495;
 controls.minDistance = 3;
 controls.maxDistance = 400;
 
-const sky = new Sky();
-sky.scale.setScalar(5000);
-scene.add(sky);
+const skyDome = new SkyDome();
+const sky = skyDome.sky;
+scene.add(skyDome.group);
 const sunDir = new THREE.Vector3();
 const sun = new THREE.DirectionalLight(0xffffff, 2.5);
+// a tight shadow box that follows the boat: sails shade the deck and the crew
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -6, right: 6, top: 7, bottom: -5, near: 1, far: 80 });
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.02;
 const hemi = new THREE.HemisphereLight(0xcfe3ff, 0x2a3c48, 0.9);
 scene.add(sun, sun.target, hemi);
 const water = new Water();
@@ -79,30 +88,40 @@ function updateSky() {
   if (key === skyKey) return;
   skyKey = key;
   const u = sky.material.uniforms;
-  u.turbidity.value = 2 + 12 * cloud + 6 * fog;
-  u.rayleigh.value = 1.2 + 2 * cloud;
-  u.mieCoefficient.value = 0.004 + 0.02 * cloud;
+  u.turbidity.value = 1.8 + 8 * cloud + 6 * fog;
+  u.rayleigh.value = 2.4 + 1.2 * cloud;
+  u.mieCoefficient.value = 0.003 + 0.02 * cloud;
   u.mieDirectionalG.value = 0.8;
   sunDir.setFromSphericalCoords(1, (90 - 38) * DEG, 200 * DEG);
   u.sunPosition.value.copy(sunDir);
   sun.position.copy(sunDir).multiplyScalar(100);
   const dim = 1 - 0.65 * cloud - 0.3 * p.weather.rain;
-  sun.intensity = 2.6 * dim;
+  sun.intensity = 3.6 * dim;
   hemi.intensity = 0.7 + 0.5 * cloud;
   water.uniforms.uSunDir.value.copy(sunDir);
   (water.uniforms.uSunColor.value as THREE.Color).setRGB(dim, 0.95 * dim, 0.85 * dim);
   const grey = new THREE.Color(0xaab4bd);
   const fogCol = new THREE.Color(0xc4d2de).lerp(grey, cloud);
-  (water.uniforms.uHorizon.value as THREE.Color).copy(fogCol);
-  (water.uniforms.uZenith.value as THREE.Color).set(0x3a6ea5).lerp(grey, cloud * 0.8);
-  (water.uniforms.uFogColor.value as THREE.Color).copy(fogCol);
+  // haze in the same (HDR) units as the sky, so the horizon blends rather than showing a dark band
+  const haze = fogCol.clone().multiplyScalar(0.3 / renderer.toneMappingExposure * 3);
+  (water.uniforms.uHorizon.value as THREE.Color).copy(haze);
+  (water.uniforms.uZenith.value as THREE.Color).set(0x3a6ea5).lerp(grey, cloud * 0.8).multiplyScalar(2.5);
+  (water.uniforms.uFogColor.value as THREE.Color).copy(haze);
   water.uniforms.uFogDensity.value = 0.0006 + 0.012 * fog * fog + 0.002 * p.weather.rain;
-  scene.fog = new THREE.FogExp2(fogCol, water.uniforms.uFogDensity.value as number);
+  scene.fog = new THREE.FogExp2(haze, water.uniforms.uFogDensity.value as number);
   sky.visible = fog < 0.6;
+  skyDome.clouds.visible = fog < 0.6;
   scene.background = fogCol;
+  const cu = skyDome.cloudU;
+  (cu.uSunDir.value as THREE.Vector3).copy(sunDir);
+  (cu.uHorizon.value as THREE.Color).copy(haze);
+  (cu.uSunColor.value as THREE.Color).setRGB(dim, 0.97 * dim, 0.92 * dim);
+  cu.uCover.value = Math.min(1, 0.05 + 0.95 * cloud + 0.3 * p.weather.rain);
+  skyDome.update(renderer, scene, camera, sim.t, sim.env.wind.meanVel, true);
   envRT?.dispose();
-  envRT = pmrem.fromScene(sky as unknown as THREE.Scene);
+  envRT = pmrem.fromCubemap(skyDome.envTexture as THREE.CubeTexture);
   scene.environment = envRT.texture;
+  water.setEnv(skyDome.envTexture);
 }
 
 // ---------- marks (anchored: show the tide setting you off) ----------
@@ -374,6 +393,7 @@ function frame(now: number) {
   updateSky();
   const b = sim.boat;
   water.update(sim.env.waves, sim.env.wind, sim.t, b.pos.x, b.pos.z, p.wind.speedKn);
+  water.updateWake(b, sim.t, sim.env.tide.current);
   // apparent wind at the masthead, in the boat frame, for the burgee
   const air = [0, 0, 0];
   const top = [0, 0, 0];
@@ -393,6 +413,10 @@ function frame(now: number) {
   updateArrows();
   updateRain(view.paused ? 0 : dt);
   updateCamera(dt);
+  skyDome.update(renderer, scene, camera, sim.t, sim.env.wind.meanVel);
+  // shadow box rides with the boat
+  sun.target.position.set(b.pos.x, b.pos.y + 1.5, b.pos.z);
+  sun.position.copy(sun.target.position).addScaledVector(sunDir, 40);
   hudT += dt;
   if (hudT > 0.1) { hudT = 0; hud.update(sim, view.timeScale, view.paused); dial.update(sim); }
   renderer.render(scene, camera);
@@ -410,4 +434,4 @@ window.addEventListener('resize', () => {
 
 // handy for poking at the physics from the browser console
 (window as unknown as { sim: Simulation }).sim = sim;
-(window as unknown as { three: unknown }).three = { camera, controls, view };
+(window as unknown as { three: unknown }).three = { camera, controls, view, renderer };

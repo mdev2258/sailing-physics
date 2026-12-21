@@ -3,12 +3,34 @@ import type { Hull } from '../physics/hull';
 import { bridleRise, type Boat, type SailRuntime } from '../physics/boat';
 import type { BoatClass } from '../physics/classes';
 import { DEG, clamp, lerp } from '../physics/math';
+import { sailTextures, type SailKind } from './sailTextures';
 
 /** Colours per class, so you can tell them apart at a glance. */
-const LIVERY: Record<string, { stripe: number; kite: number }> = {
-  iso: { stripe: 0x1d4f9c, kite: 0xd8352a },
-  '420': { stripe: 0xc0392b, kite: 0x1f6fd1 },
+const LIVERY: Record<string, { stripe: number; kite: number; accent: number; mark: string; number: string }> = {
+  iso: { stripe: 0x1d4f9c, kite: 0xd8352a, accent: 0xf2c230, mark: 'ISO', number: '1287' },
+  '420': { stripe: 0xc0392b, kite: 0x1f6fd1, accent: 0xf2c230, mark: '420', number: '51907' },
 };
+
+/** A rope or wire drawn as a thin line, optionally sagging in the middle. */
+class Rope {
+  readonly line: THREE.Line;
+  private pts: THREE.Vector3[];
+  constructor(color: number, private n = 12) {
+    this.pts = Array.from({ length: n + 1 }, () => new THREE.Vector3());
+    this.line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(this.pts), new THREE.LineBasicMaterial({ color }));
+    this.line.frustumCulled = false;
+  }
+  /** Through the given points; `sag` metres of droop at the middle of each leg. */
+  set(points: THREE.Vector3[], sag = 0) {
+    const legs = points.length - 1;
+    for (let i = 0; i <= this.n; i++) {
+      const f = (i / this.n) * legs, k = Math.min(Math.floor(f), legs - 1), u = f - k;
+      this.pts[i].copy(points[k]).lerp(points[k + 1], u);
+      this.pts[i].y -= sag * 4 * u * (1 - u);
+    }
+    (this.line.geometry as THREE.BufferGeometry).setFromPoints(this.pts);
+  }
+}
 
 function hullGeometry(hull: Hull, stripeHex: number): THREE.BufferGeometry {
   const hullPoint = (s: number, t: number, side: number) => hull.hullPoint(s, t, side);
@@ -152,24 +174,39 @@ function placeSpar(m: THREE.Object3D, a: THREE.Vector3, b: THREE.Vector3) {
 }
 
 class SailView {
-  mesh: THREE.Mesh;
+  mesh: THREE.Group;
   private geo: THREE.BufferGeometry;
-  private readonly NR = 14;
-  private readonly NC = 10;
-  constructor(color: number, opacity = 0.96) {
+  private readonly NR = 18;
+  private readonly NC = 12;
+  constructor(kind: SailKind, sail: SailRuntime, livery: (typeof LIVERY)[string]) {
     const NR = this.NR, NC = this.NC;
     this.geo = new THREE.BufferGeometry();
     this.geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array((NR + 1) * (NC + 1) * 3), 3));
+    const uv = new Float32Array((NR + 1) * (NC + 1) * 2);
+    for (let i = 0; i <= NR; i++) for (let j = 0; j <= NC; j++) { const k = (i * (NC + 1) + j) * 2; uv[k] = j / NC; uv[k + 1] = i / NR; }
+    this.geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     const idx: number[] = [];
     for (let i = 0; i < NR; i++) for (let j = 0; j < NC; j++) {
       const a = i * (NC + 1) + j, b = a + NC + 1;
       idx.push(a, b, a + 1, a + 1, b, b + 1);
     }
     this.geo.setIndex(idx);
-    this.mesh = new THREE.Mesh(this.geo, new THREE.MeshStandardMaterial({
-      color, side: THREE.DoubleSide, roughness: 0.75, transparent: opacity < 1, opacity,
-    }));
-    this.mesh.frustumCulled = false;
+    const d = sail.def;
+    const height = Math.hypot(d.p1[0] - d.p0[0], d.p1[1] - d.p0[1], d.p1[2] - d.p0[2]);
+    const [front, back] = sailTextures(kind, { classMark: livery.mark, number: livery.number, kiteColor: livery.kite, kiteAccent: livery.accent },
+      { height, chordAt: (v) => Math.max(0.2, sail.section(Math.min(v, 0.999)).chord) });
+    // cloth: matte, and a touch of light coming through it (sails glow a little when the sun is behind them)
+    const cloth = (map: THREE.Texture, side: THREE.Side) => new THREE.MeshStandardMaterial({
+      map, side, roughness: kind === 'kite' ? 0.5 : 0.7, emissive: 0xffffff, emissiveMap: map, emissiveIntensity: 0.06,
+      shadowSide: THREE.DoubleSide,
+    });
+    const a = new THREE.Mesh(this.geo, cloth(front, THREE.FrontSide));
+    const b = new THREE.Mesh(this.geo, cloth(back, THREE.BackSide));
+    a.castShadow = true;
+    a.receiveShadow = b.receiveShadow = true;
+    for (const m of [a, b]) m.frustumCulled = false;
+    this.mesh = new THREE.Group();
+    this.mesh.add(a, b);
   }
   update(s: SailRuntime, hoist: number, t: number) {
     const pos = this.geo.attributes.position as THREE.BufferAttribute;
@@ -259,6 +296,12 @@ export class BoatView {
   private crew = new Sailor(0xf2c230);
   private wire: THREE.Line;
   private burgee: THREE.Mesh;
+  private shrouds = [new Rope(0x55595e, 1), new Rope(0x55595e, 1)];
+  private forestay = new Rope(0x55595e, 1);
+  private traps = [new Rope(0x3a3d42, 8), new Rope(0x3a3d42, 8)];
+  private kicker = new Rope(0x222222, 1);
+  private jibSheets = [new Rope(0x2a63b8, 10), new Rope(0x2a63b8, 10)];
+  private kiteLines = [new Rope(0xd0a020, 12), new Rope(0xd0a020, 12)];
   private rakeKey = NaN;
   private wings: THREE.Group | null = null;
   private wingKey = '';
@@ -274,11 +317,14 @@ export class BoatView {
     this.hull = boat.hull;
     this.L = boat.L;
     const livery = LIVERY[this.cls.id] ?? LIVERY.iso;
-    const hull = new THREE.Mesh(hullGeometry(this.hull, livery.stripe), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.35, side: THREE.DoubleSide }));
-    hull.castShadow = true;
+    // glossy gelcoat: a clear coat over a slightly rough base
+    const hull = new THREE.Mesh(hullGeometry(this.hull, livery.stripe), new THREE.MeshPhysicalMaterial({
+      vertexColors: true, roughness: 0.45, clearcoat: 1, clearcoatRoughness: 0.12, side: THREE.DoubleSide,
+    }));
     this.root.add(hull);
-    this.root.add(new THREE.Mesh(deckGeometry(this.hull), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, side: THREE.DoubleSide })));
+    this.root.add(new THREE.Mesh(deckGeometry(this.hull), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, side: THREE.DoubleSide })));
     this.addFittings();
+    this.addStrake();
     // mainsheet: bridle + the sheet from the block to the boom end, or a centre sheet from the floor
     if (this.cls.mainsheet.kind === 'bridle') {
       this.bridle = new THREE.Line(new THREE.BufferGeometry().setFromPoints(Array.from({ length: 17 }, () => new THREE.Vector3())), new THREE.LineBasicMaterial({ color: 0x2b4c8c }));
@@ -303,13 +349,81 @@ export class BoatView {
     this.rudder.add(blade, tiller);
     this.rudder.position.set(R.x + 0.08, 0, 0);
     this.root.add(this.rudder);
-    this.sails = [new SailView(0xf7f3e8), new SailView(0xf7f3e8), new SailView(livery.kite, 0.97)];
+    this.sails = [new SailView('main', boat.main, livery), new SailView('jib', boat.jib, livery), new SailView('kite', boat.gennaker, livery)];
     for (const s of this.sails) this.root.add(s.mesh);
+    for (const r of [...this.shrouds, this.forestay, ...this.traps, this.kicker, ...this.jibSheets, ...this.kiteLines]) this.root.add(r.line);
     this.root.add(this.helm.group, this.crew.group);
     this.wire = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]), new THREE.LineBasicMaterial({ color: 0x333333 }));
     this.root.add(this.wire);
     this.burgee = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.35, 8), new THREE.MeshStandardMaterial({ color: 0xff3b3b }));
     this.root.add(this.burgee);
+    // everything casts and receives shadows (the sails set their own: only one face casts)
+    const sailParts = new Set(this.sails.flatMap((s) => s.mesh.children));
+    this.root.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh && !sailParts.has(o)) o.castShadow = o.receiveShadow = true;
+    });
+  }
+
+  /** Rubbing strake: a dark rubber D-section round the gunwale. */
+  private addStrake() {
+    const pts: THREE.Vector3[] = [];
+    const N = 40;
+    for (let i = 0; i <= N; i++) { const p = this.hull.hullPoint(i / N, 1, -1); pts.push(new THREE.Vector3(p[0], p[1] - 0.01, p[2] - 0.006)); }
+    for (let i = N; i >= 0; i--) { const p = this.hull.hullPoint(i / N, 1, 1); pts.push(new THREE.Vector3(p[0], p[1] - 0.01, p[2] + 0.006)); }
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 160, 0.016, 6), new THREE.MeshStandardMaterial({ color: 0x2b2e33, roughness: 0.6 }));
+    this.root.add(tube);
+  }
+
+  /** Chainplate on the gunwale, a little aft of the mast. */
+  private chainplate(side: number, aft = 0.12): THREE.Vector3 {
+    const x = this.cls.rig.mastX - aft;
+    const p = this.hull.hullPoint(clamp(x / this.L, 0, 1), 1, side);
+    return new THREE.Vector3(p[0], p[1] + 0.02, p[2] - side * 0.03);
+  }
+
+  /** Standing rigging, trapeze wires, kicker, and the sheets to wherever the sails are. */
+  private updateRigging(b: Boat, gp: THREE.Vector3, boomDir: THREE.Vector3, harness: THREE.Vector3 | null, harnessSide: number) {
+    const V = (p: number[]) => new THREE.Vector3(p[0], p[1], p[2]);
+    const hounds = V(b.mastPoint(this.cls.rig.houndsH));
+    [-1, 1].forEach((sd, i) => {
+      this.shrouds[i].set([hounds, this.chainplate(sd)]);
+      // trapeze: hooked on to the shroud base with shock cord when not in use
+      if (harness && sd === harnessSide) this.traps[i].set([hounds, harness]);
+      else {
+        const park = this.chainplate(sd, 0.05).add(new THREE.Vector3(0.05, 0.95, -sd * 0.12));
+        this.traps[i].set([hounds, park], 0.02);
+      }
+    });
+    const stemS = 0.995;
+    this.forestay.set([hounds, new THREE.Vector3(this.L * stemS, this.hull.sheerY(stemS) + 0.02, 0)]);
+    this.kicker.set([gp.clone().addScaledVector(boomDir, 0.55), V(b.mastPoint(0.12))]);
+    // jib sheets: from the clew to a fairlead on each side deck; the lazy one sags across
+    const jf = b.jib.section(0);
+    const clew = V(jf.p).addScaledVector(V(jf.c), jf.chord);
+    const lee = clew.z >= 0 ? 1 : -1;
+    const { zIn } = deckHelpers(this.hull);
+    const fx = this.cls.rig.mastX - 0.6;
+    [-1, 1].forEach((sd, i) => {
+      const lead = new THREE.Vector3(fx, this.hull.deckAt(fx) + 0.04, sd * (zIn(fx / this.L) + 0.05));
+      const cleat = new THREE.Vector3(fx - 0.5, this.hull.cockpit.floorY + 0.25, sd * 0.1);
+      if (sd === lee) this.jibSheets[i].set([clew, lead, cleat], 0.01);
+      else this.jibSheets[i].set([clew, lead, cleat], 0.18);
+    });
+    // spinnaker / gennaker sheets: from the clew back to blocks on the quarters (and the guy to the pole end)
+    const kiteUp = b.genHoist > 0.05;
+    for (const r of this.kiteLines) r.line.visible = kiteUp;
+    if (kiteUp) {
+      const gf = b.gennaker.section(0);
+      const kclew = V(gf.p).addScaledVector(V(gf.c), gf.chord);
+      const klee = kclew.z >= 0 ? 1 : -1;
+      const quarter = (sd: number) => { const p = this.hull.hullPoint(0.08, 1, sd); return new THREE.Vector3(p[0], p[1] + 0.03, p[2] - sd * 0.04); };
+      this.kiteLines[0].set([kclew, quarter(klee)], 0.05);
+      if (this.cls.rig.kite.kind === 'sym') {
+        const tack = V(b.gennaker.def.p0);
+        const hook = this.chainplate(-klee, 0.35);
+        this.kiteLines[1].set([tack, hook, quarter(-klee)], 0.02);
+      } else this.kiteLines[1].set([kclew, quarter(-klee)], 0.4);
+    }
   }
 
   /** Centre console / board case, toe straps, control-line loops, aft hatch, mast gate. */
@@ -457,11 +571,8 @@ export class BoatView {
     this.poseSailor(this.helm, b.helm, b.side, false, b);
     const onWire = Math.abs(b.crew.z) > b.railZ(b.crew.x) + 0.25;
     const harness = this.poseSailor(this.crew, b.crew, b.side, true, b);
-    this.wire.visible = onWire;
-    if (onWire) {
-      const pts = [new THREE.Vector3(...b.mastPoint(this.cls.rig.houndsH)), harness];
-      (this.wire.geometry as THREE.BufferGeometry).setFromPoints(pts);
-    }
+    this.wire.visible = false;
+    this.updateRigging(b, gp, boomDir, onWire ? harness : null, Math.sign(b.crew.z) || b.side);
     // burgee points downwind of the apparent wind at the masthead
     const top = new THREE.Vector3(...b.mastPoint(this.cls.rig.mastHeight + 0.25));
     const dir = apparentBody.clone().setY(0);
